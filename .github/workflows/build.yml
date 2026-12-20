@@ -24,14 +24,14 @@ permissions:
   contents: read
 
 env:
-  # The editor API (plugin-api/ColorizingDMDPlugin.h, version 8) of the editor's sources:
-  # the editor's tag v3.99.36.
+  # The editor API (plugin-api/ColorizingDMDPlugin.h, version 14) of the editor's sources:
+  # the editor's tag v4.0.0.
   COLORIZINGDMD_REPOSITORY: PPUC/PPUC-Colorizing-DMD
-  COLORIZINGDMD_SHA: 36411ca9abffae9522c5ca0cb391b4d1471d0c2b
-  # The VPX plugin SDK (plugins/plugins) of PPUC's vpinball fork, at the commit the editor pins
+  COLORIZINGDMD_SHA: 033068dcae285cb0b5b20271786eaa628bf785d4
+  # The VPX plugin SDK (plugins/plugins) of vpinball, at the commit the editor pins
   # (VPINBALL_SHA in its .github/workflows/qt-editor.yml).
-  VPINBALL_REPOSITORY: PPUC/vpinball
-  VPINBALL_SHA: f87cba08cff98047b8ce3a14a62780de9f51b462
+  VPINBALL_REPOSITORY: vpinball/vpinball
+  VPINBALL_SHA: f1cdebb1632670c06e5b9e5b095d8f16706ce7df
   # As the editor's macOS package.
   MACOS_DEPLOYMENT_TARGET: '13.3'
 
