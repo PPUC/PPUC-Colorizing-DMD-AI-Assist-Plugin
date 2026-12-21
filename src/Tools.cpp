@@ -2552,7 +2552,8 @@ json colorizeFromReference(const Editor& editor, const json& arguments)
                                               : throw ToolError("leftover is nearby, colors or "
                                                                 "keep, not '" + leftover + "'.");
     choices.radius = static_cast<int>(std::clamp(arguments.value("radius", 4LL), 1LL, 32LL));
-    for (const auto& [shade, color] : arguments.value("colors", json::object()).items()) {
+    const json shadeColors = arguments.value("colors", json::object());
+    for (const auto& [shade, color] : shadeColors.items()) {
         choices.shadeColors[static_cast<uint8_t>(std::stoi(shade))] =
             rgb565From(color.get<std::string>());
     }

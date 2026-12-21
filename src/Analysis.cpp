@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <set>
-#include <unordered_map>
+#include <string>
 
 namespace aiassist {
 
@@ -170,17 +170,18 @@ std::vector<VaryingRegion> varyingRegions(const std::vector<Plane<uint8_t>>& ori
         ++next;
 
         // Its contents across the frames, and whether they grow to the left.
-        std::set<std::vector<uint8_t>> contents;
+        // Strings, not vectors, as keys: GCC 13 warns falsely about comparing vectors of bytes.
+        std::set<std::string> contents;
         std::set<int> leftmost;
         std::set<int> rightmost;
         for (const Plane<uint8_t>& original : originals) {
-            std::vector<uint8_t> content;
+            std::string content;
             int left = region.x1;
             int right = -1;
             for (int y = region.y0; y < region.y1; ++y) {
                 for (int x = region.x0; x < region.x1; ++x) {
                     const uint8_t shade = original.at(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
-                    content.push_back(shade);
+                    content.push_back(static_cast<char>(shade));
                     if (shade) {
                         left = std::min(left, x);
                         right = std::max(right, x);
@@ -210,7 +211,8 @@ std::vector<SpriteCandidate> spriteCandidates(const std::vector<Plane<uint8_t>>&
                                               uint32_t minPositions)
 {
     // Each pattern (its size and shades) with where it was found.
-    std::map<std::vector<uint8_t>, SpriteCandidate> found;
+    // Keyed by the pattern's size and shades as a string (see varyingRegions).
+    std::map<std::string, SpriteCandidate> found;
     for (uint32_t frame = 0; frame < originals.size(); ++frame) {
         const Plane<uint8_t>& original = originals[frame];
         const uint32_t width = original.width;
@@ -262,9 +264,8 @@ std::vector<SpriteCandidate> spriteCandidates(const std::vector<Plane<uint8_t>>&
                 const uint32_t y = static_cast<uint32_t>(index / width) - static_cast<uint32_t>(y0);
                 shades[static_cast<std::size_t>(y) * w + x] = original.pixels[index];
             }
-            std::vector<uint8_t> key{static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8),
-                                     static_cast<uint8_t>(h)};
-            key.insert(key.end(), shades.begin(), shades.end());
+            std::string key{static_cast<char>(w), static_cast<char>(w >> 8), static_cast<char>(h)};
+            key.append(shades.begin(), shades.end());
             SpriteCandidate& candidate = found[key];
             candidate.width = w;
             candidate.height = h;
