@@ -24,10 +24,10 @@ permissions:
   contents: read
 
 env:
-  # The editor API (plugin-api/ColorizingDMDPlugin.h, version 14) of the editor's sources:
-  # the editor's tag v4.0.0.
+  # The editor API (plugin-api/ColorizingDMDPlugin.h, version 15) of the editor's sources,
+  # after v4.0.0 (sprites, colors, triggers and lights for plugins).
   COLORIZINGDMD_REPOSITORY: PPUC/PPUC-Colorizing-DMD
-  COLORIZINGDMD_SHA: 033068dcae285cb0b5b20271786eaa628bf785d4
+  COLORIZINGDMD_SHA: 2532e763577edb9078abf7a1e246246714385aed
   # The VPX plugin SDK (plugins/plugins) of vpinball, at the commit the editor pins
   # (VPINBALL_SHA in its .github/workflows/qt-editor.yml).
   VPINBALL_REPOSITORY: vpinball/vpinball

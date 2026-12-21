@@ -32,6 +32,11 @@ For a closed group of testers; it is not part of the editor's public releases. S
 - Scenes: scenes made of project frames, the frames that start them (needs editor API version
   9) and the frames' durations (version 13); the editor's own Edit menu helpers such as shadows
   and dynamic to static (`run_editor_actions`, version 12).
+- The rest of the editor's sections (needs editor API version 15): sprites captured from frames,
+  their names, shape modes and detection areas and the frames' sprite slots; palettes and color
+  sets; color rotations; PUP and monochrome triggers and DOF events; speaker lights and light
+  effects; brightness and frames pasted onto frames (`get_frame_details`, `get_project_colors`
+  and the changes of `apply_identification_changes`).
 
 ## Build
 

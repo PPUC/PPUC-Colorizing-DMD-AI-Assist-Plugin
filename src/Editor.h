@@ -188,6 +188,7 @@ public:
                                       static_cast<uint32_t>(pixels.size())) != 0;
     }
     [[nodiscard]] const ColorizingDMDEditorAPI* api() const { return m_api; }
+    [[nodiscard]] uint32_t endpoint() const { return m_endpoint; }
 
 private:
     const ColorizingDMDEditorAPI* m_api;
@@ -255,6 +256,11 @@ public:
     }
 
     [[nodiscard]] int apiVersion() const { return m_api->version; }
+    // Runs reads of the API on the main thread, in one go.
+    void read(const std::function<void(const ColorizingDMDEditorAPI*)>& reads) const
+    {
+        m_run([&]() { reads(m_api); });
+    }
     [[nodiscard]] bool canEdit() const { return m_api->version >= 2; }
     [[nodiscard]] bool canRunRuntime() const { return m_api->version >= 5; }
     // Whether each sprite has an HD picture.

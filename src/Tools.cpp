@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1393,6 +1394,49 @@ void requireApi(const ColorizingDMDEditorAPI* api, int version, const std::strin
     }
 }
 
+// A speaker light color, "#rrggbb" or "#wwrrggbb", as 0xWWRRGGBB.
+uint32_t lightColorFrom(const std::string& text)
+{
+    if ((text.size() != 7 && text.size() != 9) || text[0] != '#') {
+        throw ToolError("Light colors are \"#rrggbb\" or \"#wwrrggbb\", not '" + text + "'.");
+    }
+    return static_cast<uint32_t>(std::stoul(text.substr(1), nullptr, 16));
+}
+
+// Parts of a frame's settings (CDMDPI_SETTINGS_*) from their names.
+uint32_t settingsPartsFrom(const json& names)
+{
+    static const std::pair<const char*, uint32_t> kParts[] = {
+        {"dynamic_zones", CDMDPI_SETTINGS_DYNAMIC_ZONES},
+        {"dynamic_colors", CDMDPI_SETTINGS_DYNAMIC_COLORS},
+        {"dynamic_shadows", CDMDPI_SETTINGS_DYNAMIC_SHADOWS},
+        {"background", CDMDPI_SETTINGS_BACKGROUND},
+        {"background_mask", CDMDPI_SETTINGS_BACKGROUND_MASK},
+        {"sprites", CDMDPI_SETTINGS_SPRITES},
+        {"color_rotations", CDMDPI_SETTINGS_COLOR_ROTATIONS},
+        {"identification", CDMDPI_SETTINGS_IDENTIFICATION},
+        {"trigger", CDMDPI_SETTINGS_TRIGGER},
+        {"lights", CDMDPI_SETTINGS_LIGHTS},
+        {"duration", CDMDPI_SETTINGS_DURATION},
+        {"dof_events", CDMDPI_SETTINGS_DOF_EVENTS},
+    };
+    uint32_t parts = 0;
+    for (const json& value : names) {
+        const std::string name = value.get<std::string>();
+        bool known = false;
+        for (const auto& [text, part] : kParts) {
+            if (name == text) {
+                parts |= part;
+                known = true;
+            }
+        }
+        if (!known) {
+            throw ToolError("Unknown part '" + name + "'.");
+        }
+    }
+    return parts;
+}
+
 // What a scene shows when it has played (CDMDPI_SCENE_KEEP_LAST, _BLACK, _PREVIOUS).
 uint32_t sceneFinishFrom(const json& change)
 {
@@ -1623,6 +1667,297 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
             made = session.moveFrames(frames, before);
             what = std::to_string(frames.size()) + " frames moved before frame " +
                    std::to_string(before);
+        } else if (op == "capture_sprite") {
+            requireApi(api, 15, "Capturing sprites");
+            const uint32_t frame = frameArgument(frameCount, change);
+            const uint32_t sprite = change.contains("sprite") && !change["sprite"].is_null()
+                                        ? change["sprite"].get<uint32_t>()
+                                        : CDMDPI_NONE;
+            const std::string name = change.value("name", std::string());
+            std::vector<uint8_t> select;
+            ColorizingDMDRect area{0, 0, 0, 0};
+            if (change.contains("rows")) {
+                select = maskFrom(snapshot, change);
+            } else {
+                const json& box = change.at("area");
+                area = {box.at("x").get<uint32_t>(), box.at("y").get<uint32_t>(),
+                        box.at("width").get<uint32_t>(), box.at("height").get<uint32_t>()};
+            }
+            uint32_t index = CDMDPI_NONE;
+            made = api->CaptureSprite(session.endpoint(), sprite, name.c_str(), frame, area.x,
+                                      area.y, area.width, area.height,
+                                      select.empty() ? nullptr : select.data(),
+                                      static_cast<uint32_t>(select.size()), &index) != 0;
+            what = (sprite == CDMDPI_NONE ? "new sprite " + idText(index) + " '" + name + "'"
+                                          : "sprite " + std::to_string(sprite) + " captured anew") +
+                   " from frame " + std::to_string(frame);
+        } else if (op == "delete_sprite") {
+            requireApi(api, 15, "Deleting sprites");
+            const uint32_t sprite = change.at("sprite").get<uint32_t>();
+            made = api->DeleteSprite(session.endpoint(), sprite) != 0;
+            what = "sprite " + std::to_string(sprite) + " deleted";
+        } else if (op == "set_sprite") {
+            requireApi(api, 15, "Sprite settings");
+            const uint32_t sprite = change.at("sprite").get<uint32_t>();
+            made = true;
+            what = "sprite " + std::to_string(sprite) + ":";
+            if (change.contains("name")) {
+                const std::string name = change["name"].get<std::string>();
+                made = made && api->SetSpriteName(session.endpoint(), sprite, name.c_str()) != 0;
+                what += " named '" + name + "'";
+            }
+            if (change.contains("shape")) {
+                const bool shape = change["shape"].get<bool>();
+                made = made && api->SetSpriteShapeMode(session.endpoint(), sprite, shape ? 1 : 0) != 0;
+                what += shape ? " shape mode" : " shades";
+            }
+            if (change.contains("detection_areas")) {
+                std::vector<ColorizingDMDRect> areas;
+                for (const json& box : change["detection_areas"]) {
+                    areas.push_back({box.at("x").get<uint32_t>(), box.at("y").get<uint32_t>(),
+                                     box.at("width").get<uint32_t>(),
+                                     box.at("height").get<uint32_t>()});
+                }
+                made = made && api->SetSpriteDetectionAreas(session.endpoint(), sprite,
+                                                            areas.data(),
+                                                            static_cast<uint32_t>(areas.size())) != 0;
+                what += " " + std::to_string(areas.size()) + " detection areas";
+            }
+        } else if (op == "set_frame_sprites") {
+            requireApi(api, 15, "Sprite slots");
+            const std::vector<uint32_t> frames = framesFrom(api, frameCount, change);
+            std::vector<ColorizingDMDSpriteSlot> given;
+            for (const json& slot : change.at("slots")) {
+                ColorizingDMDSpriteSlot entry{};
+                entry.sprite = slot.at("sprite").get<uint32_t>();
+                entry.minX = slot.value("min_x", 0U);
+                entry.minY = slot.value("min_y", 0U);
+                entry.maxX = slot.value("max_x", snapshot.project.originalWidth - 1);
+                entry.maxY = slot.value("max_y", snapshot.project.originalHeight - 1);
+                entry.offsetX = slot.value("offset_x", 0);
+                entry.offsetY = slot.value("offset_y", 0);
+                given.push_back(entry);
+            }
+            made = true;
+            for (uint32_t frame : frames) {
+                std::vector<ColorizingDMDSpriteSlot> slots;
+                if (change.value("add", false)) {
+                    slots.resize(api->GetFrameSpriteSlots(frame, nullptr, 0));
+                    api->GetFrameSpriteSlots(frame, slots.data(), static_cast<uint32_t>(slots.size()));
+                    slots.erase(std::remove_if(slots.begin(), slots.end(),
+                                               [](const ColorizingDMDSpriteSlot& slot) {
+                                                   return slot.sprite == CDMDPI_NONE;
+                                               }),
+                                slots.end());
+                }
+                slots.insert(slots.end(), given.begin(), given.end());
+                made = made && api->SetFrameSpriteSlots(session.endpoint(), frame, slots.data(),
+                                                        static_cast<uint32_t>(slots.size())) != 0;
+            }
+            what = std::to_string(frames.size()) + " frames: " + std::to_string(given.size()) +
+                   " sprite slots" + (change.value("add", false) ? " added" : "");
+        } else if (op == "set_palette_colors") {
+            requireApi(api, 15, "Palettes");
+            const uint32_t palette = change.at("palette").get<uint32_t>();
+            std::vector<uint16_t> colors;
+            for (const json& color : change.at("colors")) {
+                colors.push_back(rgb565From(color.get<std::string>()));
+            }
+            made = api->SetPaletteColors(session.endpoint(), palette, colors.data(),
+                                         static_cast<uint32_t>(colors.size())) != 0;
+            what = "palette " + std::to_string(palette) + ": " + std::to_string(colors.size()) +
+                   " colors";
+        } else if (op == "set_color_set") {
+            requireApi(api, 15, "Color sets");
+            const uint32_t set = change.at("set").get<uint32_t>();
+            std::vector<uint16_t> colors;
+            for (const json& color : change.value("colors", json::array())) {
+                colors.push_back(rgb565From(color.get<std::string>()));
+            }
+            uint32_t active = 0;
+            api->GetColorSet(set, nullptr, 0, nullptr, 0, &active);
+            active = change.contains("active") ? (change["active"].get<bool>() ? 1 : 0) : active;
+            const std::string name = change.value("name", std::string());
+            made = api->SetColorSet(session.endpoint(), set,
+                                    change.contains("colors") ? colors.data() : nullptr,
+                                    static_cast<uint32_t>(colors.size()),
+                                    change.contains("name") ? name.c_str() : nullptr, active) != 0;
+            what = "color set " + std::to_string(set);
+        } else if (op == "set_color_rotations") {
+            requireApi(api, 15, "Color rotations");
+            const uint32_t frame = frameArgument(frameCount, change);
+            const bool hd = change.value("plane", std::string("sd")) == "hd";
+            std::vector<ColorizingDMDColorRotation> rotations;
+            for (const json& rotation : change.at("rotations")) {
+                ColorizingDMDColorRotation entry{};
+                const json& colors = rotation.at("colors");
+                if (colors.size() > CDMDPI_COLOR_ROTATION_COLORS) {
+                    throw ToolError("A color rotation has at most 62 colors.");
+                }
+                for (const json& color : colors) {
+                    entry.colors[entry.length++] = rgb565From(color.get<std::string>());
+                }
+                entry.delayMs = rotation.value("delay_ms", 100U);
+                rotations.push_back(entry);
+            }
+            made = api->SetColorRotations(session.endpoint(), frame, hd ? 1 : 0, rotations.data(),
+                                          static_cast<uint32_t>(rotations.size())) != 0;
+            what = "frame " + std::to_string(frame) + ": " + std::to_string(rotations.size()) +
+                   " color rotations" + (hd ? " (HD)" : "");
+        } else if (op == "set_pup_trigger") {
+            requireApi(api, 15, "PUP triggers");
+            const uint32_t frame = frameArgument(frameCount, change);
+            const uint32_t trigger = change.contains("trigger") && !change["trigger"].is_null()
+                                         ? change["trigger"].get<uint32_t>()
+                                         : CDMDPI_NONE;
+            made = api->SetFramePupTrigger(session.endpoint(), frame, trigger) != 0;
+            what = "frame " + std::to_string(frame) + ": PUP trigger " + idText(trigger);
+        } else if (op == "set_monochrome") {
+            requireApi(api, 15, "Monochrome triggers");
+            const uint32_t frame = frameArgument(frameCount, change);
+            const std::string mode = change.value("mode", std::string("none"));
+            const uint32_t value = mode == "gray"      ? CDMDPI_MONOCHROME_GRAY
+                                   : mode == "palette" ? CDMDPI_MONOCHROME_PALETTE
+                                   : mode == "none"    ? CDMDPI_MONOCHROME_NONE
+                                                       : throw ToolError("mode is none, gray or "
+                                                                         "palette.");
+            made = api->SetFrameMonochrome(session.endpoint(), frame, value) != 0;
+            what = "frame " + std::to_string(frame) + ": monochrome " + mode;
+        } else if (op == "set_dof_events") {
+            requireApi(api, 15, "DOF events");
+            const uint32_t frame = frameArgument(frameCount, change);
+            std::vector<ColorizingDMDDofEvent> events;
+            for (const json& event : change.at("events")) {
+                const std::string type = event.at("type").get<std::string>();
+                if (type.size() != 1) {
+                    throw ToolError("A DOF event's type is one capital letter.");
+                }
+                ColorizingDMDDofEvent entry{};
+                entry.type = static_cast<uint32_t>(type[0]);
+                entry.number = event.at("number").get<int32_t>();
+                entry.value = event.at("value").get<int32_t>();
+                entry.hasOffValue = event.contains("off_value") ? 1 : 0;
+                entry.offValue = event.value("off_value", 0);
+                events.push_back(entry);
+            }
+            made = api->SetDofEvents(session.endpoint(), frame, events.data(),
+                                     static_cast<uint32_t>(events.size())) != 0;
+            what = "frame " + std::to_string(frame) + ": " + std::to_string(events.size()) +
+                   " DOF events";
+        } else if (op == "set_frame_lights") {
+            requireApi(api, 15, "Speaker lights");
+            const std::vector<uint32_t> frames = framesFrom(api, frameCount, change);
+            const json& channels = change.at("channels");
+            if (channels.size() != CDMDPI_LIGHT_CHANNELS) {
+                throw ToolError("channels lists what the frame does to each of the 4 channels.");
+            }
+            std::vector<ColorizingDMDLightAction> actions;
+            for (const json& channel : channels) {
+                const std::string kind = channel.value("kind", std::string("unchanged"));
+                ColorizingDMDLightAction action{};
+                action.kind = kind == "effect"      ? CDMDPI_LIGHT_EFFECT
+                              : kind == "color"     ? CDMDPI_LIGHT_COLOR
+                              : kind == "off"       ? CDMDPI_LIGHT_OFF
+                              : kind == "unchanged" ? CDMDPI_LIGHT_UNCHANGED
+                                                    : throw ToolError("A channel's kind is "
+                                                                      "unchanged, effect, color "
+                                                                      "or off.");
+                action.effectId = channel.value("effect", 0U);
+                action.color = lightColorFrom(channel.value("color", std::string("#000000")));
+                actions.push_back(action);
+            }
+            made = true;
+            for (uint32_t frame : frames) {
+                made = made && api->SetFrameLights(session.endpoint(), frame, actions.data(),
+                                                   static_cast<uint32_t>(actions.size())) != 0;
+            }
+            what = std::to_string(frames.size()) + " frames: speaker lights";
+        } else if (op == "set_light_effect") {
+            requireApi(api, 15, "Light effects");
+            ColorizingDMDLightEffect effect{};
+            effect.id = change.value("id", 0U);
+            if (effect.id) {
+                for (uint32_t index = 0;; ++index) {
+                    ColorizingDMDLightEffect existing{};
+                    if (!api->GetLightEffect(index, &existing)) {
+                        throw ToolError("There is no light effect " + std::to_string(effect.id) +
+                                        ".");
+                    }
+                    if (existing.id == effect.id) {
+                        effect = existing;
+                        break;
+                    }
+                }
+            } else {
+                effect.speed = 1000;
+                effect.brightness = 255;
+            }
+            if (change.contains("name")) {
+                const std::string name = change["name"].get<std::string>();
+                std::snprintf(effect.name, sizeof effect.name, "%s", name.c_str());
+            }
+            effect.mode = change.value("mode", effect.mode);
+            effect.options = change.value("options", effect.options);
+            effect.speed = change.value("speed", effect.speed);
+            effect.durationMs = change.value("duration_ms", effect.durationMs);
+            effect.brightness = change.value("brightness", effect.brightness);
+            if (change.contains("colors")) {
+                const json& colors = change["colors"];
+                for (std::size_t index = 0; index < 3; ++index) {
+                    effect.colors[index] =
+                        index < colors.size() ? lightColorFrom(colors[index].get<std::string>()) : 0;
+                }
+            }
+            uint32_t id = 0;
+            made = api->SetLightEffect(session.endpoint(), &effect, &id) != 0;
+            what = "light effect " + std::to_string(id) + " '" + effect.name + "'";
+        } else if (op == "set_brightness") {
+            requireApi(api, 15, "Brightness");
+            const std::vector<uint32_t> frames = framesFrom(api, frameCount, change);
+            const bool hd = change.value("plane", std::string("sd")) == "hd";
+            const uint32_t percent = change.at("percent").get<uint32_t>();
+            made = true;
+            for (uint32_t frame : frames) {
+                std::vector<uint8_t> select;
+                if (change.contains("areas")) {
+                    // The areas are in original pixels; the selection is the plane's size.
+                    uint32_t width = 0;
+                    uint32_t height = 0;
+                    api->GetColorizedFrame(frame, hd ? 1 : 0, nullptr, 0, &width, &height);
+                    const std::vector<uint8_t> inside = areasPlane(snapshot, change["areas"]);
+                    const uint32_t sx = std::max<uint32_t>(1, width / snapshot.project.originalWidth);
+                    const uint32_t sy =
+                        std::max<uint32_t>(1, height / snapshot.project.originalHeight);
+                    select.resize(static_cast<std::size_t>(width) * height);
+                    for (uint32_t y = 0; y < height; ++y) {
+                        for (uint32_t x = 0; x < width; ++x) {
+                            select[static_cast<std::size_t>(y) * width + x] =
+                                inside[static_cast<std::size_t>(y / sy) *
+                                           snapshot.project.originalWidth +
+                                       x / sx];
+                        }
+                    }
+                }
+                made = made && api->SetBrightness(session.endpoint(), frame, hd ? 1 : 0,
+                                                  select.empty() ? nullptr : select.data(),
+                                                  static_cast<uint32_t>(select.size()),
+                                                  percent) != 0;
+            }
+            what = std::to_string(frames.size()) + " frames: brightness " +
+                   std::to_string(percent) + "%" + (hd ? " (HD)" : "");
+        } else if (op == "paste_frames") {
+            requireApi(api, 15, "Pasting frames");
+            std::vector<uint32_t> sources;
+            for (const json& frame : change.at("sources")) {
+                sources.push_back(frame.get<uint32_t>());
+            }
+            const std::vector<uint32_t> targets = framesFrom(api, frameCount, change);
+            const uint32_t parts = settingsPartsFrom(change.value("parts", json::array()));
+            made = api->PasteFrames(session.endpoint(), sources.data(),
+                                    static_cast<uint32_t>(sources.size()), targets.data(),
+                                    static_cast<uint32_t>(targets.size()), parts) != 0;
+            what = std::to_string(sources.size()) + " frames pasted onto " +
+                   std::to_string(targets.size());
         } else if (op == "merge_masks") {
             // The mask keep ignores what both ignore, and the frames of drop use it (each
             // keeping its shape mode); drop stays, unused.
@@ -1878,7 +2213,11 @@ json spritesAndBackgrounds(const Editor& editor)
     }
     std::ostringstream text;
     const auto [currentBackground, currentSprite] = editor.currentBackgroundAndSprite();
-    text << "sprite | shape (SD) | HD | frames looking for it\n";
+    text << "sprite | shape (SD) | HD | frames looking for it"
+         << (editor.apiVersion() >= 15 ? " | name, mode, source frame, detection areas (x,y "
+                                         "WxH in sprite pixels)"
+                                       : "")
+         << '\n';
     for (uint32_t sprite = 0; sprite < project.spriteCount; ++sprite) {
         const SpriteData sd = editor.sprite(sprite, false);
         const std::array<uint32_t, 4> box = shapeBox(sd.mask);
@@ -1890,7 +2229,20 @@ json spritesAndBackgrounds(const Editor& editor)
         }
         text << " | "
              << (project.hdWidth && !editor.sprite(sprite, true).picture.empty() ? "yes" : "no")
-             << " | " << framesText(spriteFrames[sprite]) << '\n';
+             << " | " << framesText(spriteFrames[sprite]);
+        if (editor.apiVersion() >= 15) {
+            ColorizingDMDSpriteInfo info{};
+            editor.read([&](const ColorizingDMDEditorAPI* api) { api->GetSpriteInfo(sprite, &info); });
+            text << " | '" << info.name << "', " << (info.shapeMode ? "shape mode" : "shades")
+                 << ", from frame " << idText(info.sourceFrame) << ", detection areas:";
+            for (const ColorizingDMDRect& area : info.detectionAreas) {
+                if (area.x != CDMDPI_NONE) {
+                    text << ' ' << area.x << ',' << area.y << ' ' << area.width << 'x'
+                         << area.height << ';';
+                }
+            }
+        }
+        text << '\n';
     }
     text << "\nbackground | frames that have it\n";
     for (uint32_t background = 0; background < project.backgroundCount; ++background) {
@@ -1967,6 +2319,167 @@ json backgroundImage(const Editor& editor, const json& arguments)
                                           std::to_string(picture.height) + ", shown " +
                                           std::to_string(scale) + "x)."),
                               imageContent(scaled(colorizedPicture(picture), scale))})}};
+}
+
+// ---- Editor API 15: what the Frame, Colors and Light sections show ----------------------
+
+void requireVersion(const Editor& editor, int version, const std::string& what)
+{
+    if (editor.apiVersion() < version) {
+        throw ToolError(what + " needs editor API version " + std::to_string(version) +
+                        "; this editor has " + std::to_string(editor.apiVersion()) + ".");
+    }
+}
+
+std::string colorText(uint16_t color)
+{
+    const auto [r, g, b] = fromRgb565(color);
+    char text[8];
+    std::snprintf(text, sizeof text, "#%02x%02x%02x", r, g, b);
+    return text;
+}
+
+std::string lightColorText(uint32_t color)
+{
+    char text[10];
+    if (color >> 24) {
+        std::snprintf(text, sizeof text, "#%08x", color);
+    } else {
+        std::snprintf(text, sizeof text, "#%06x", color & 0xffffff);
+    }
+    return text;
+}
+
+json frameDetails(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    requireVersion(editor, 15, "Frame details");
+    const uint32_t frame = requireFrame(project, arguments);
+    json details;
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        uint32_t pup = CDMDPI_NONE;
+        uint32_t scene = CDMDPI_NONE;
+        uint32_t monochrome = CDMDPI_MONOCHROME_NONE;
+        api->GetFrameTriggers(frame, &pup, &scene, &monochrome);
+        details["pupTrigger"] = pup == CDMDPI_NONE ? json() : json(pup);
+        details["scene"] = scene == CDMDPI_NONE ? json() : json(scene);
+        details["monochrome"] = monochrome == CDMDPI_MONOCHROME_GRAY      ? "gray"
+                                : monochrome == CDMDPI_MONOCHROME_PALETTE ? "palette"
+                                                                          : "none";
+        std::vector<ColorizingDMDDofEvent> events(api->GetDofEvents(frame, nullptr, 0));
+        api->GetDofEvents(frame, events.data(), static_cast<uint32_t>(events.size()));
+        details["dofEvents"] = json::array();
+        for (const ColorizingDMDDofEvent& event : events) {
+            json entry{{"type", std::string(1, static_cast<char>(event.type))},
+                       {"number", event.number},
+                       {"value", event.value}};
+            if (event.hasOffValue) {
+                entry["off_value"] = event.offValue;
+            }
+            details["dofEvents"].push_back(entry);
+        }
+        std::vector<ColorizingDMDSpriteSlot> slots(api->GetFrameSpriteSlots(frame, nullptr, 0));
+        api->GetFrameSpriteSlots(frame, slots.data(), static_cast<uint32_t>(slots.size()));
+        details["spriteSlots"] = json::array();
+        for (const ColorizingDMDSpriteSlot& slot : slots) {
+            details["spriteSlots"].push_back(
+                {{"sprite", slot.sprite == CDMDPI_NONE ? json() : json(slot.sprite)},
+                 {"min_x", slot.minX},
+                 {"min_y", slot.minY},
+                 {"max_x", slot.maxX},
+                 {"max_y", slot.maxY},
+                 {"offset_x", slot.offsetX},
+                 {"offset_y", slot.offsetY}});
+        }
+        for (const bool hd : {false, true}) {
+            ColorizingDMDColorRotation rotations[CDMDPI_COLOR_ROTATIONS] = {};
+            const uint32_t count =
+                api->GetColorRotations(frame, hd ? 1 : 0, rotations, CDMDPI_COLOR_ROTATIONS);
+            json list = json::array();
+            for (uint32_t index = 0; index < count; ++index) {
+                if (!rotations[index].length) {
+                    continue;
+                }
+                json colors = json::array();
+                for (uint32_t color = 0; color < rotations[index].length; ++color) {
+                    colors.push_back(colorText(rotations[index].colors[color]));
+                }
+                list.push_back({{"rotation", index},
+                                {"delay_ms", rotations[index].delayMs},
+                                {"colors", colors}});
+            }
+            details[hd ? "colorRotationsHd" : "colorRotations"] = list;
+        }
+        ColorizingDMDLightAction lights[CDMDPI_LIGHT_CHANNELS] = {};
+        const uint32_t channels = api->GetFrameLights(frame, lights, CDMDPI_LIGHT_CHANNELS);
+        details["lights"] = json::array();
+        for (uint32_t channel = 0; channel < channels; ++channel) {
+            const ColorizingDMDLightAction& light = lights[channel];
+            json entry{{"kind", light.kind == CDMDPI_LIGHT_EFFECT  ? "effect"
+                                : light.kind == CDMDPI_LIGHT_COLOR ? "color"
+                                : light.kind == CDMDPI_LIGHT_OFF   ? "off"
+                                                                   : "unchanged"}};
+            if (light.kind == CDMDPI_LIGHT_EFFECT) {
+                entry["effect"] = light.effectId;
+            }
+            if (light.kind == CDMDPI_LIGHT_COLOR) {
+                entry["color"] = lightColorText(light.color);
+            }
+            details["lights"].push_back(entry);
+        }
+    });
+    return json{{"content",
+                 json::array({textContent("Frame " + std::to_string(frame) + ":\n" +
+                                          details.dump(1))})}};
+}
+
+json projectColors(const Editor& editor)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    requireVersion(editor, 15, "Palettes and color sets");
+    std::ostringstream text;
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        text << "Palettes (64 colors each, from the files the project was made of):\n";
+        for (uint32_t palette = 0; palette < project.paletteCount; ++palette) {
+            uint16_t colors[64] = {};
+            char name[64] = {};
+            const uint32_t count = api->GetPalette(palette, colors, 64, name, sizeof name);
+            text << palette << " '" << name << "':";
+            for (uint32_t index = 0; index < count; ++index) {
+                text << ' ' << colorText(colors[index]);
+            }
+            text << '\n';
+        }
+        text << "\nActive color sets of the Colors section (" << project.colorCount
+             << " colors used of each):\n";
+        for (uint32_t set = 0; set < 64; ++set) {
+            uint16_t colors[16] = {};
+            char name[64] = {};
+            uint32_t active = 0;
+            if (!api->GetColorSet(set, colors, 16, name, sizeof name, &active) || !active) {
+                continue;
+            }
+            text << set << " '" << name << "':";
+            for (uint32_t index = 0; index < std::min<uint32_t>(16, project.colorCount); ++index) {
+                text << ' ' << colorText(colors[index]);
+            }
+            text << '\n';
+        }
+        text << "\nLight effects (WS2812FX segments the frames start):\n";
+        for (uint32_t index = 0;; ++index) {
+            ColorizingDMDLightEffect effect{};
+            if (!api->GetLightEffect(index, &effect)) {
+                break;
+            }
+            text << "id " << effect.id << " '" << effect.name << "': mode " << effect.mode
+                 << ", options " << effect.options << ", speed " << effect.speed
+                 << " ms, duration " << effect.durationMs << " ms, brightness "
+                 << effect.brightness << ", colors " << lightColorText(effect.colors[0]) << ' '
+                 << lightColorText(effect.colors[1]) << ' ' << lightColorText(effect.colors[2])
+                 << '\n';
+        }
+    });
+    return json{{"content", json::array({textContent(text.str())})}};
 }
 
 // ---- Proposing pictures ------------------------------------------------------------------
@@ -2414,7 +2927,29 @@ json changesSchema()
          "(ID or null): the scene the frame starts. Editor API 13: op set_frame_duration: "
          "frames or section, duration_ms (null: a scene frame takes the scene's again). op "
          "merge_masks: keep, drop (masks): keep ignores what both ignore and the frames of "
-         "drop use it, as mask_merges proposes."},
+         "drop use it, as mask_merges proposes. "
+         "Editor API 15: op capture_sprite: frame, area (original pixels) or rows ('#' the "
+         "pixels to take), name (a new sprite, 1-31 bytes) or sprite (to capture anew); its "
+         "first detection area is the whole capture, frames get it with set_frame_sprites. op "
+         "delete_sprite: sprite. op set_sprite: sprite, name, shape (bool), detection_areas "
+         "(up to 4, sprite pixels, each with 4 sprite pixels in a row). op set_frame_sprites: "
+         "frames or section (or frame), slots [{sprite, min_x, min_y, max_x, max_y (original "
+         "pixels, inclusive, default the whole frame), offset_x, offset_y}] in drawing order, "
+         "add: true keeps the frame's slots. op set_palette_colors: palette, colors. op "
+         "set_color_set: set (0-63), colors, name, active. op set_color_rotations: frame, "
+         "plane, rotations [{colors (up to 62), delay_ms}] (up to 4, the others cleared). op "
+         "set_pup_trigger: frame, trigger (0-49999 or null). op set_monochrome: frame, mode "
+         "(none, gray, palette). op set_dof_events: frame, events [{type (a capital letter: S "
+         "solenoid, L lamp ...), number, value, off_value}]. op set_frame_lights: frames or "
+         "section, channels (4: {kind unchanged, effect (with effect: its id), color (with "
+         "color \"#rrggbb\" or \"#wwrrggbb\"), off}). op set_light_effect: id (to change; "
+         "without: a new one), name, mode (WS2812FX FX_MODE_*), options, speed (ms per cycle), "
+         "duration_ms, colors (3), brightness (0-255). op set_brightness: frames or section, "
+         "percent (0-2000), plane, areas (original pixels; default the whole picture). op "
+         "paste_frames: sources, frames or section (the targets: one source onto all, else in "
+         "order), parts (settings copied too: dynamic_zones, dynamic_colors, dynamic_shadows, "
+         "background, background_mask, sprites, color_rotations, identification, trigger, "
+         "lights, duration, dof_events)."},
         {"items",
          {{"type", "object"},
           {"properties",
@@ -2424,7 +2959,31 @@ json changesSchema()
                         "set_dynamic_colors", "copy_dynamic", "add_frame",
                         "move_frames", "create_hd", "create_sprite_hd", "delete_frames",
                         "set_section", "delete_section", "create_scene", "set_frame_scene",
-                        "set_frame_duration", "merge_masks"}}}},
+                        "set_frame_duration", "merge_masks", "capture_sprite",
+                        "delete_sprite", "set_sprite", "set_frame_sprites",
+                        "set_palette_colors", "set_color_set", "set_color_rotations",
+                        "set_pup_trigger", "set_monochrome", "set_dof_events",
+                        "set_frame_lights", "set_light_effect", "set_brightness",
+                        "paste_frames"}}}},
+            {"area", area},
+            {"detection_areas", {{"type", "array"}, {"items", area}}},
+            {"slots", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+            {"add", {{"type", "boolean"}}},
+            {"palette", {{"type", "integer"}}},
+            {"active", {{"type", "boolean"}}},
+            {"plane", {{"type", "string"}, {"enum", {"sd", "hd"}}}},
+            {"rotations", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+            {"trigger", {{"type", {"integer", "null"}}}},
+            {"mode", {{"type", {"string", "integer"}}}},
+            {"events", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+            {"channels", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+            {"id", {{"type", "integer"}}},
+            {"options", {{"type", "integer"}}},
+            {"speed", {{"type", "integer"}}},
+            {"brightness", {{"type", "integer"}}},
+            {"percent", {{"type", "integer"}}},
+            {"sources", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+            {"parts", {{"type", "array"}, {"items", {{"type", "string"}}}}},
             {"keep", {{"type", "integer"}}},
             {"drop", {{"type", "integer"}}},
             {"scene", {{"type", {"integer", "null"}}}},
@@ -2699,6 +3258,18 @@ json toolList()
           "looking for it) and every background (the frames that have it), with the ones the "
           "author has open."},
          {"inputSchema", schema(json::object())}},
+        {{"name", "get_frame_details"},
+         {"description",
+          "What the Frame section sets for a frame beyond list_frames (editor API 15): its PUP "
+          "trigger, the scene it starts, its monochrome trigger, DOF events, sprite slots (the "
+          "sprite, the bounds it is looked for in, the offset it is drawn at), color rotations "
+          "on both planes and what it does to the 4 speaker light channels."},
+         {"inputSchema", schema({{"frame", {{"type", "integer"}}}}, json::array({"frame"}))}},
+        {{"name", "get_project_colors"},
+         {"description",
+          "The project's palettes, the active color sets of the Colors section and the light "
+          "effects the frames start (editor API 15)."},
+         {"inputSchema", schema(json::object())}},
         {{"name", "get_sprite_image"},
          {"description",
           "A sprite's picture, cut to its shape (a checker outside it), enlarged with a grid."},
@@ -2859,6 +3430,12 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
         if (name == "list_sprites_and_backgrounds") {
             return spritesAndBackgrounds(editor);
         }
+        if (name == "get_frame_details") {
+            return frameDetails(editor, arguments);
+        }
+        if (name == "get_project_colors") {
+            return projectColors(editor);
+        }
         if (name == "get_sprite_image") {
             return spriteImage(editor, arguments);
         }
@@ -2947,7 +3524,14 @@ std::string serverInstructions()
            "change create_scene makes one of project frames (group by group), set_frame_scene "
            "makes a frame start it, set_frame_duration times the frames of an animation. The "
            "editor's own Edit menu helpers (shadows, grow selection, dynamic to static) run with "
-           "run_editor_actions (editor API 12).";
+           "run_editor_actions (editor API 12).\n\n"
+           "Editor API 15 gives you the rest of the Frame, Sprites, Colors and Light sections: "
+           "get_frame_details and get_project_colors read them; the changes capture_sprite, "
+           "set_sprite and set_frame_sprites make sprites of sprite_candidates and put them on "
+           "frames, set_color_rotations, set_pup_trigger, set_monochrome, set_dof_events, "
+           "set_frame_lights and set_light_effect set what a frame does, set_palette_colors and "
+           "set_color_set the colors, set_brightness and paste_frames what Brightness... and "
+           "Paste do. As always: propose, let the author agree, then apply as one step.";
 }
 
 }  // namespace aiassist
