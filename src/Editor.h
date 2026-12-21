@@ -153,11 +153,62 @@ public:
                m_api->MoveFrames(m_endpoint, frames.data(), static_cast<uint32_t>(frames.size()),
                                  before) != 0;
     }
+    // Version 9: a scene of the frames (group by group); its ID and first frame, or nullopt
+    // when refused.
+    std::optional<std::pair<uint32_t, uint32_t>> createScene(
+        const ColorizingDMDScene& scene, const std::vector<uint32_t>& frames) const
+    {
+        if (m_api->version < 9) {
+            return std::nullopt;
+        }
+        uint32_t sceneId = CDMDPI_NONE;
+        uint32_t firstFrame = CDMDPI_NONE;
+        if (!m_api->CreateScene(m_endpoint, &scene, frames.data(),
+                                static_cast<uint32_t>(frames.size()), &sceneId, &firstFrame)) {
+            return std::nullopt;
+        }
+        return std::make_pair(sceneId, firstFrame);
+    }
+    bool setFrameScene(uint32_t frame, uint32_t scene) const
+    {
+        return m_api->version >= 9 && m_api->SetFrameScene(m_endpoint, frame, scene) != 0;
+    }
+    // Version 13: the frame's duration; CDMDPI_NONE gives a frame of a scene the scene's.
+    bool setFrameDuration(uint32_t frame, uint32_t durationMs) const
+    {
+        return m_api->version >= 13 && m_api->SetFrameDuration(m_endpoint, frame, durationMs) != 0;
+    }
+    // Version 3: a colorized picture (RGB565, the plane's size), written where write is not 0.
+    bool setFramePicture(uint32_t frame, bool hd, const std::vector<uint16_t>& pixels,
+                         const std::vector<uint8_t>& write) const
+    {
+        return m_api->version >= 3 &&
+               m_api->SetFramePicture(m_endpoint, frame, hd ? 1 : 0, pixels.data(),
+                                      write.empty() ? nullptr : write.data(),
+                                      static_cast<uint32_t>(pixels.size())) != 0;
+    }
     [[nodiscard]] const ColorizingDMDEditorAPI* api() const { return m_api; }
 
 private:
     const ColorizingDMDEditorAPI* m_api;
     uint32_t m_endpoint;
+};
+
+// A picture proposed to the author (ReviewPictures): of a frame, background or sprite
+// (CDMDPI_PICTURE_*), on one plane, written where write is not 0 (empty write: everywhere).
+struct ProposedPicture {
+    uint32_t kind = CDMDPI_PICTURE_FRAME;
+    uint32_t index = 0;
+    bool hd = false;
+    std::vector<uint16_t> pixels;
+    std::vector<uint8_t> write;
+    std::string label;
+};
+
+// A sprite as the editor has it (version 3).
+struct SpriteData {
+    Plane<uint16_t> picture;
+    Plane<uint8_t> mask;
 };
 
 // What the runtime did with a run of originals (RunOriginals).
@@ -437,6 +488,153 @@ public:
         return frames;
     }
 
+    // ---- Version 3: backgrounds, sprites and the author's review window --------------------
+    [[nodiscard]] Plane<uint8_t> readBackgroundMask(uint32_t frame, bool hd) const
+    {
+        Plane<uint8_t> plane;
+        const uint32_t size =
+            m_api->GetBackgroundMask(frame, hd ? 1 : 0, nullptr, 0, &plane.width, &plane.height);
+        plane.pixels.resize(size);
+        if (size) {
+            m_api->GetBackgroundMask(frame, hd ? 1 : 0, plane.pixels.data(), size, nullptr,
+                                     nullptr);
+        }
+        return plane;
+    }
+    [[nodiscard]] Plane<uint16_t> readBackgroundPicture(uint32_t background, bool hd) const
+    {
+        Plane<uint16_t> plane;
+        const uint32_t size = m_api->GetBackgroundPicture(background, hd ? 1 : 0, nullptr, 0,
+                                                          &plane.width, &plane.height);
+        plane.pixels.resize(size);
+        if (size) {
+            m_api->GetBackgroundPicture(background, hd ? 1 : 0, plane.pixels.data(), size,
+                                        nullptr, nullptr);
+        }
+        return plane;
+    }
+    [[nodiscard]] std::vector<uint32_t> readFrameSprites(uint32_t frame) const
+    {
+        std::vector<uint32_t> sprites(m_api->GetFrameSprites(frame, nullptr, 0));
+        if (!sprites.empty()) {
+            m_api->GetFrameSprites(frame, sprites.data(), static_cast<uint32_t>(sprites.size()));
+        }
+        return sprites;
+    }
+    [[nodiscard]] SpriteData readSprite(uint32_t sprite, bool hd) const
+    {
+        SpriteData data;
+        const uint32_t size = m_api->GetSpritePicture(sprite, hd ? 1 : 0, nullptr, 0,
+                                                      &data.picture.width, &data.picture.height);
+        data.picture.pixels.resize(size);
+        if (size) {
+            m_api->GetSpritePicture(sprite, hd ? 1 : 0, data.picture.pixels.data(), size, nullptr,
+                                    nullptr);
+        }
+        const uint32_t maskSize = m_api->GetSpriteMask(sprite, hd ? 1 : 0, nullptr, 0,
+                                                       &data.mask.width, &data.mask.height);
+        data.mask.pixels.resize(maskSize);
+        if (maskSize) {
+            m_api->GetSpriteMask(sprite, hd ? 1 : 0, data.mask.pixels.data(), maskSize, nullptr,
+                                 nullptr);
+        }
+        return data;
+    }
+
+    [[nodiscard]] Plane<uint8_t> backgroundMask(uint32_t frame, bool hd) const
+    {
+        Plane<uint8_t> plane;
+        m_run([&]() { plane = readBackgroundMask(frame, hd); });
+        return plane;
+    }
+    [[nodiscard]] Plane<uint16_t> backgroundPicture(uint32_t background, bool hd) const
+    {
+        Plane<uint16_t> plane;
+        m_run([&]() { plane = readBackgroundPicture(background, hd); });
+        return plane;
+    }
+    [[nodiscard]] std::vector<uint32_t> frameSprites(uint32_t frame) const
+    {
+        std::vector<uint32_t> sprites;
+        m_run([&]() { sprites = readFrameSprites(frame); });
+        return sprites;
+    }
+    // The sprites of every frame, in one go.
+    [[nodiscard]] std::vector<std::vector<uint32_t>> allFrameSprites(uint32_t frameCount) const
+    {
+        std::vector<std::vector<uint32_t>> sprites(frameCount);
+        m_run([&]() {
+            for (uint32_t frame = 0; frame < frameCount; ++frame) {
+                sprites[frame] = readFrameSprites(frame);
+            }
+        });
+        return sprites;
+    }
+    [[nodiscard]] SpriteData sprite(uint32_t index, bool hd) const
+    {
+        SpriteData data;
+        m_run([&]() { data = readSprite(index, hd); });
+        return data;
+    }
+    // The background and sprite panels' current ones; CDMDPI_NONE without.
+    [[nodiscard]] std::pair<uint32_t, uint32_t> currentBackgroundAndSprite() const
+    {
+        std::pair<uint32_t, uint32_t> current{CDMDPI_NONE, CDMDPI_NONE};
+        m_run([&]() {
+            current = {m_api->GetCurrentBackground(), m_api->GetCurrentSprite()};
+        });
+        return current;
+    }
+
+    // Opens the editor's review window with the pictures; the author applies those they want
+    // as one undo step. Returns whether the window opened.
+    bool reviewPictures(const std::string& title, const std::string& undoName,
+                        const std::vector<ProposedPicture>& pictures) const
+    {
+        if (m_api->version < 3 || pictures.empty()) {
+            return false;
+        }
+        std::vector<ColorizingDMDPicture> entries;
+        for (const ProposedPicture& picture : pictures) {
+            ColorizingDMDPicture entry{};
+            entry.kind = picture.kind;
+            entry.index = picture.index;
+            entry.hd = picture.hd ? 1 : 0;
+            entry.pixels = picture.pixels.data();
+            entry.write = picture.write.empty() ? nullptr : picture.write.data();
+            entry.count = static_cast<uint32_t>(picture.pixels.size());
+            entry.label = picture.label.c_str();
+            entries.push_back(entry);
+        }
+        bool opened = false;
+        // The editor copies the pictures at the call; the window tells nothing back the
+        // assistant needs (it reads the project again).
+        m_run([&]() {
+            opened = m_api->ReviewPictures(m_endpoint, title.c_str(), undoName.c_str(),
+                                           entries.data(), static_cast<uint32_t>(entries.size()),
+                                           &reviewClosed, nullptr) != 0;
+        });
+        return opened;
+    }
+
+    // ---- Version 12: the editor's own actions ----------------------------------------------
+    [[nodiscard]] bool editorActionEnabled(const std::string& action) const
+    {
+        bool enabled = false;
+        if (m_api->version >= 12) {
+            m_run([&]() { enabled = m_api->IsEditorActionEnabled(action.c_str()) != 0; });
+        }
+        return enabled;
+    }
+    bool runEditorAction(const std::string& action) const
+    {
+        bool ran = false;
+        if (m_api->version >= 12) {
+            m_run([&]() { ran = m_api->RunEditorAction(m_endpoint, action.c_str()) != 0; });
+        }
+        return ran;
+    }
+
     bool showFrames(uint32_t current, const std::vector<uint32_t>& frames) const
     {
         bool shown = false;
@@ -480,6 +678,8 @@ public:
     }
 
 private:
+    static void MSGPIAPI reviewClosed(void*, uint32_t) {}
+
     const ColorizingDMDEditorAPI* m_api;
     uint32_t m_endpoint;
     Runner m_run;

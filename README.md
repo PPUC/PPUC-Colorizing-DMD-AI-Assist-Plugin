@@ -22,7 +22,16 @@ For a closed group of testers; it is not part of the editor's public releases. S
   search order matters (needs version 6).
 - Tidying up: which frames and sprites lack HD (`hd_survey`), Create HD with the editor's
   filters, deleting frames, naming and deleting sections (needs editor API version 8).
-- Planned: the analysis tools (varying pixels, mask merging, dynamic parts, sprite candidates).
+- Colorizing: a reference frame's colors carried to frames that show the same picture, the
+  differing pixels filled as the reference colors that shade nearby (`colorize_from_reference`),
+  and pictures the assistant draws (`propose_pictures`), both proposed in the editor's review
+  window; sprites and backgrounds as pictures (needs editor API version 3).
+- Analyses: what varies in the frames of a scene (`varying_regions`), patterns that recur at
+  other places as sprite candidates (`sprite_candidates`), comparison masks that can be merged
+  without frames catching each other (`mask_merges`, the change `merge_masks`).
+- Scenes: scenes made of project frames, the frames that start them (needs editor API version
+  9) and the frames' durations (version 13); the editor's own Edit menu helpers such as shadows
+  and dynamic to static (`run_editor_actions`, version 12).
 
 ## Build
 

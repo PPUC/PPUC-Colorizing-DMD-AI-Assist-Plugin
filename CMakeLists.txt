@@ -22,6 +22,8 @@ endif()
 find_package(Threads REQUIRED)
 
 add_library(AIAssistPlugin MODULE
+    src/Analysis.cpp
+    src/Analysis.h
     src/Editor.h
     src/Identify.cpp
     src/Identify.h
@@ -87,7 +89,8 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     add_executable(aiassist_tests tests/RethemeTests.cpp src/Retheme.cpp
-        tests/IdentifyTests.cpp src/Identify.cpp)
+        tests/IdentifyTests.cpp src/Identify.cpp
+        tests/AnalysisTests.cpp src/Analysis.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE
         "${COLORIZINGDMD_DIR}/plugin-api"

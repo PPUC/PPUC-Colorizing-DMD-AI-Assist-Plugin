@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "Analysis.h"
 #include "Identify.h"
 #include "Png.h"
 #include "Retheme.h"
@@ -291,10 +292,40 @@ json frameImage(const Editor& editor, const json& arguments)
                               dynamicPicture(original, editor.dynamicMask(frame),
                                              project.colorCount));
     }
+    if (view == "background") {
+        if (info.background == CDMDPI_NONE) {
+            throw ToolError("Frame " + std::to_string(frame) + " has no background.");
+        }
+        // The colorized picture with the background's pixels where its mask lets it through
+        // tinted cyan, and the background itself.
+        const Plane<uint16_t> colorized = editor.colorized(frame, hd);
+        const Plane<uint8_t> mask = editor.backgroundMask(frame, hd);
+        Picture through = colorizedPicture(colorized);
+        if (mask.pixels.size() == colorized.pixels.size()) {
+            for (uint32_t y = 0; y < mask.height; ++y) {
+                for (uint32_t x = 0; x < mask.width; ++x) {
+                    if (mask.at(x, y)) {
+                        const auto [r, g, b] = fromRgb565(colorized.at(x, y));
+                        through.set(static_cast<int>(x), static_cast<int>(y),
+                                    static_cast<uint8_t>(r / 3), static_cast<uint8_t>((g + 510) / 3),
+                                    static_cast<uint8_t>((b + 510) / 3));
+                    }
+                }
+            }
+        }
+        pictures.emplace_back("where background " + std::to_string(info.background) +
+                                  " shows through (cyan)",
+                              through);
+        const Plane<uint16_t> background = editor.backgroundPicture(info.background, hd);
+        if (!background.empty()) {
+            pictures.emplace_back("background " + std::to_string(info.background),
+                                  colorizedPicture(background));
+        }
+    }
     if (pictures.empty()) {
         throw ToolError("Unknown view '" + view +
-                        "'; use original, colorized, original_and_colorized, comparison_mask or "
-                        "dynamic.");
+                        "'; use original, colorized, original_and_colorized, comparison_mask, "
+                        "dynamic or background.");
     }
     json content = json::array();
     std::string caption = "Frame " + std::to_string(frame) + ":";
@@ -337,6 +368,52 @@ json showFrames(const Editor& editor, const json& arguments)
         throw ToolError("The editor did not show the frames.");
     }
     return json{{"content", json::array({textContent("Shown in the editor.")})}};
+}
+
+// The editor's own Edit menu helpers (editor API 12), on the frames shown and selected first.
+// Each runs as its own undo step of the editor, as from the menu.
+json runEditorActions(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    if (editor.apiVersion() < 12) {
+        throw ToolError("The editor's actions need editor API version 12; this editor has " +
+                        std::to_string(editor.apiVersion()) + ".");
+    }
+    if (arguments.contains("frame")) {
+        const uint32_t frame = requireFrame(project, arguments);
+        std::vector<uint32_t> frames;
+        for (const json& value : arguments.value("select", json::array())) {
+            const long long index = value.get<long long>();
+            if (index < 0 || index >= static_cast<long long>(project.frameCount)) {
+                throw ToolError("'select' must list existing frame indexes.");
+            }
+            frames.push_back(static_cast<uint32_t>(index));
+        }
+        if (!editor.showFrames(frame, frames)) {
+            throw ToolError("The editor did not show the frames.");
+        }
+    }
+    const json actions = arguments.at("actions");
+    if (!actions.is_array() || actions.empty()) {
+        throw ToolError("'actions' lists the actions to run, in order.");
+    }
+    std::ostringstream text;
+    for (const json& value : actions) {
+        const std::string action = value.get<std::string>();
+        const uint64_t before = requireProject(editor).revision;
+        if (!editor.editorActionEnabled(action) || !editor.runEditorAction(action)) {
+            text << action << ": not run (an unknown action, or not possible now: no frame "
+                 << "shown, the Runtime view on). The actions after it were not run.\n";
+            return json{{"content", json::array({textContent(text.str())})}, {"isError", true}};
+        }
+        const uint64_t after = requireProject(editor).revision;
+        text << action << ": "
+             << (after != before ? "ran, the project changed (one undo step)"
+                                 : "ran, the project is unchanged (a selection action, or "
+                                   "nothing to do; the status bar says why)")
+             << '\n';
+    }
+    return json{{"content", json::array({textContent(text.str())})}};
 }
 
 // ---- Retheming template ------------------------------------------------------------------
@@ -1316,6 +1393,56 @@ void requireApi(const ColorizingDMDEditorAPI* api, int version, const std::strin
     }
 }
 
+// What a scene shows when it has played (CDMDPI_SCENE_KEEP_LAST, _BLACK, _PREVIOUS).
+uint32_t sceneFinishFrom(const json& change)
+{
+    const std::string finish = change.value("finish", std::string("keep_last"));
+    if (finish == "keep_last") {
+        return CDMDPI_SCENE_KEEP_LAST;
+    }
+    if (finish == "black") {
+        return CDMDPI_SCENE_BLACK;
+    }
+    if (finish == "previous") {
+        return CDMDPI_SCENE_PREVIOUS;
+    }
+    throw ToolError("finish is keep_last, black or previous, not '" + finish + "'.");
+}
+
+// How a scene plays: CDMDPI_SCENE_* from their names.
+uint32_t sceneFlagsFrom(const ColorizingDMDEditorAPI* api, const json& change)
+{
+    static const std::pair<const char*, uint32_t> kFlags[] = {
+        {"interruptable", CDMDPI_SCENE_INTERRUPTABLE},
+        {"immediate_start", CDMDPI_SCENE_IMMEDIATE_START},
+        {"random_group", CDMDPI_SCENE_RANDOM_GROUP},
+        {"background", CDMDPI_SCENE_BACKGROUND},
+        {"only_dynamic", CDMDPI_SCENE_ONLY_DYNAMIC},
+        {"replace_black", CDMDPI_SCENE_REPLACE_BLACK},
+        {"resume", CDMDPI_SCENE_RESUME},
+        {"back_and_forth", CDMDPI_SCENE_BACK_AND_FORTH},
+        {"start_with_next_frame", CDMDPI_SCENE_START_WITH_NEXT_FRAME},
+    };
+    uint32_t flags = 0;
+    for (const json& value : change.value("flags", json::array())) {
+        const std::string name = value.get<std::string>();
+        bool known = false;
+        for (const auto& [text, flag] : kFlags) {
+            if (name == text) {
+                if (flag == CDMDPI_SCENE_START_WITH_NEXT_FRAME) {
+                    requireApi(api, 14, "start_with_next_frame");
+                }
+                flags |= flag;
+                known = true;
+            }
+        }
+        if (!known) {
+            throw ToolError("Unknown scene flag '" + name + "'.");
+        }
+    }
+    return flags;
+}
+
 // Makes the changes in the open batch (on the main thread); a description per change, or a
 // ToolError naming the change the editor refused.
 std::vector<std::string> makeChanges(const EditSession& session, const Snapshot& snapshot,
@@ -1496,6 +1623,82 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
             made = session.moveFrames(frames, before);
             what = std::to_string(frames.size()) + " frames moved before frame " +
                    std::to_string(before);
+        } else if (op == "merge_masks") {
+            // The mask keep ignores what both ignore, and the frames of drop use it (each
+            // keeping its shape mode); drop stays, unused.
+            const uint32_t keep = change.at("keep").get<uint32_t>();
+            const uint32_t drop = change.at("drop").get<uint32_t>();
+            if (keep >= snapshot.comparisonMasks.size() || drop >= snapshot.comparisonMasks.size() ||
+                keep == drop) {
+                throw ToolError("merge_masks needs two different existing masks.");
+            }
+            std::vector<uint8_t> merged = snapshot.comparisonMasks[keep].pixels;
+            const std::vector<uint8_t>& dropped = snapshot.comparisonMasks[drop].pixels;
+            for (std::size_t index = 0; index < merged.size() && index < dropped.size(); ++index) {
+                merged[index] = merged[index] || dropped[index] ? 1 : 0;
+            }
+            made = session.setComparisonMask(keep, merged);
+            uint32_t moved = 0;
+            for (uint32_t frame = 0; made && frame < frameCount; ++frame) {
+                ColorizingDMDFrameInfo info{};
+                if (api->GetFrameInfo(frame, &info) && info.comparisonMask == drop) {
+                    made = session.setFrameComparison(frame, keep, info.shapeMode != 0);
+                    ++moved;
+                }
+            }
+            what = "mask " + std::to_string(keep) + " ignores what mask " + std::to_string(drop) +
+                   " does too, and its " + std::to_string(moved) + " frames use it";
+        } else if (op == "create_scene") {
+            requireApi(api, 9, "Scenes");
+            std::vector<uint32_t> frames;
+            for (const json& frame : change.at("frames")) {
+                const long long index = frame.get<long long>();
+                if (index < 0 || index >= static_cast<long long>(frameCount)) {
+                    throw ToolError("Frame " + std::to_string(index) + " does not exist.");
+                }
+                frames.push_back(static_cast<uint32_t>(index));
+            }
+            const std::string name = change.value("name", std::string());
+            ColorizingDMDScene scene{};
+            scene.sceneId = change.contains("scene") && !change["scene"].is_null()
+                                ? change["scene"].get<uint32_t>()
+                                : CDMDPI_NONE;
+            scene.name = name.c_str();
+            scene.groups = change.value("groups", 1U);
+            scene.durationMs = change.value("duration_ms", 0U);
+            scene.repeat = change.value("repeat", 0U);
+            scene.finish = sceneFinishFrom(change);
+            scene.autoStartSeconds = change.value("auto_start_seconds", 0U);
+            scene.flags = sceneFlagsFrom(api, change);
+            const auto created = session.createScene(scene, frames);
+            made = created.has_value();
+            what = made ? "scene " + std::to_string(created->first) + " of " +
+                              std::to_string(frames.size()) + " new frames from frame " +
+                              std::to_string(created->second)
+                        : "a scene of " + std::to_string(frames.size()) + " frames";
+            frameCount += made ? static_cast<uint32_t>(frames.size()) : 0u;
+        } else if (op == "set_frame_scene") {
+            requireApi(api, 9, "Scenes");
+            const uint32_t frame = frameArgument(frameCount, change);
+            const uint32_t scene = change.contains("scene") && !change["scene"].is_null()
+                                       ? change["scene"].get<uint32_t>()
+                                       : CDMDPI_NONE;
+            made = session.setFrameScene(frame, scene);
+            what = "frame " + std::to_string(frame) + " starts scene " + idText(scene);
+        } else if (op == "set_frame_duration") {
+            requireApi(api, 13, "Frame durations");
+            const std::vector<uint32_t> frames = framesFrom(api, frameCount, change);
+            const uint32_t duration = change.contains("duration_ms") &&
+                                              !change["duration_ms"].is_null()
+                                          ? change["duration_ms"].get<uint32_t>()
+                                          : CDMDPI_NONE;
+            made = true;
+            for (uint32_t frame : frames) {
+                made = made && session.setFrameDuration(frame, duration);
+            }
+            what = std::to_string(frames.size()) + " frames: " +
+                   (duration == CDMDPI_NONE ? std::string("the scene's duration")
+                                            : std::to_string(duration) + " ms");
         } else {
             throw ToolError("Unknown change '" + op + "'.");
         }
@@ -1605,6 +1808,521 @@ json applyIdentificationChanges(const Editor& editor, const json& arguments)
     return json{{"content", json::array({textContent(text)})}};
 }
 
+// ---- Sprites and backgrounds -------------------------------------------------------------
+
+// A picture over black, where the shape (if any) does not cover dimmed to a dark checker.
+Picture shapedPicture(const Plane<uint16_t>& picture, const Plane<uint8_t>& shape)
+{
+    Picture out(static_cast<int>(picture.width), static_cast<int>(picture.height));
+    for (uint32_t y = 0; y < picture.height; ++y) {
+        for (uint32_t x = 0; x < picture.width; ++x) {
+            const bool covered = shape.pixels.size() != picture.pixels.size() || shape.at(x, y);
+            if (covered) {
+                const auto [r, g, b] = fromRgb565(picture.at(x, y));
+                out.set(static_cast<int>(x), static_cast<int>(y), r, g, b);
+            } else {
+                const uint8_t checker = ((x / 2 + y / 2) % 2) ? 40 : 24;
+                out.set(static_cast<int>(x), static_cast<int>(y), checker, checker, checker);
+            }
+        }
+    }
+    return out;
+}
+
+// The box around the pixels a shape covers (x1, y1 exclusive); all 0 when it covers none.
+std::array<uint32_t, 4> shapeBox(const Plane<uint8_t>& shape)
+{
+    std::array<uint32_t, 4> box{shape.width, shape.height, 0, 0};
+    for (uint32_t y = 0; y < shape.height; ++y) {
+        for (uint32_t x = 0; x < shape.width; ++x) {
+            if (shape.at(x, y)) {
+                box[0] = std::min(box[0], x);
+                box[1] = std::min(box[1], y);
+                box[2] = std::max(box[2], x + 1);
+                box[3] = std::max(box[3], y + 1);
+            }
+        }
+    }
+    return box[2] ? box : std::array<uint32_t, 4>{0, 0, 0, 0};
+}
+
+std::string framesText(const std::vector<uint32_t>& frames, std::size_t limit = 12)
+{
+    std::string text;
+    for (std::size_t index = 0; index < frames.size() && index < limit; ++index) {
+        text += (index ? ", " : "") + std::to_string(frames[index]);
+    }
+    if (frames.size() > limit) {
+        text += " ... (" + std::to_string(frames.size()) + ")";
+    }
+    return text.empty() ? std::string("-") : text;
+}
+
+json spritesAndBackgrounds(const Editor& editor)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    const std::vector<std::vector<uint32_t>> frameSprites =
+        editor.allFrameSprites(project.frameCount);
+    std::vector<std::vector<uint32_t>> spriteFrames(project.spriteCount);
+    std::vector<std::vector<uint32_t>> backgroundFrames(project.backgroundCount);
+    for (uint32_t frame = 0; frame < project.frameCount; ++frame) {
+        for (uint32_t sprite : frameSprites[frame]) {
+            if (sprite < spriteFrames.size()) {
+                spriteFrames[sprite].push_back(frame);
+            }
+        }
+        const std::optional<ColorizingDMDFrameInfo> info = editor.frame(frame);
+        if (info && info->background < backgroundFrames.size()) {
+            backgroundFrames[info->background].push_back(frame);
+        }
+    }
+    std::ostringstream text;
+    const auto [currentBackground, currentSprite] = editor.currentBackgroundAndSprite();
+    text << "sprite | shape (SD) | HD | frames looking for it\n";
+    for (uint32_t sprite = 0; sprite < project.spriteCount; ++sprite) {
+        const SpriteData sd = editor.sprite(sprite, false);
+        const std::array<uint32_t, 4> box = shapeBox(sd.mask);
+        text << sprite << (sprite == currentSprite ? " (current)" : "") << " | ";
+        if (box[2]) {
+            text << box[2] - box[0] << "x" << box[3] - box[1] << " at " << box[0] << "," << box[1];
+        } else {
+            text << "empty";
+        }
+        text << " | "
+             << (project.hdWidth && !editor.sprite(sprite, true).picture.empty() ? "yes" : "no")
+             << " | " << framesText(spriteFrames[sprite]) << '\n';
+    }
+    text << "\nbackground | frames that have it\n";
+    for (uint32_t background = 0; background < project.backgroundCount; ++background) {
+        text << background << (background == currentBackground ? " (current)" : "") << " | "
+             << framesText(backgroundFrames[background]) << '\n';
+    }
+    return json{{"content", json::array({textContent(text.str())})}};
+}
+
+json spriteImage(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    const long long sprite = arguments.at("sprite").get<long long>();
+    if (sprite < 0 || sprite >= static_cast<long long>(project.spriteCount)) {
+        throw ToolError("Sprite " + std::to_string(sprite) + " does not exist; the project has " +
+                        std::to_string(project.spriteCount) + ".");
+    }
+    const bool hd = arguments.value("plane", std::string("sd")) == "hd";
+    const int scale = static_cast<int>(std::clamp(arguments.value("scale", 6LL), 1LL, 8LL));
+    const SpriteData data = editor.sprite(static_cast<uint32_t>(sprite), hd);
+    if (data.picture.empty()) {
+        throw ToolError("Sprite " + std::to_string(sprite) + " has no " + (hd ? "HD" : "SD") +
+                        " picture.");
+    }
+    // Only the part the shape covers, with a pixel of room.
+    std::array<uint32_t, 4> box = shapeBox(data.mask);
+    if (!box[2]) {
+        box = {0, 0, data.picture.width, data.picture.height};
+    }
+    box[0] = box[0] ? box[0] - 1 : 0;
+    box[1] = box[1] ? box[1] - 1 : 0;
+    box[2] = std::min(data.picture.width, box[2] + 1);
+    box[3] = std::min(data.picture.height, box[3] + 1);
+    Plane<uint16_t> picture;
+    Plane<uint8_t> shape;
+    picture.width = shape.width = box[2] - box[0];
+    picture.height = shape.height = box[3] - box[1];
+    for (uint32_t y = box[1]; y < box[3]; ++y) {
+        for (uint32_t x = box[0]; x < box[2]; ++x) {
+            picture.pixels.push_back(data.picture.at(x, y));
+            shape.pixels.push_back(data.mask.empty() ? 1 : data.mask.at(x, y));
+        }
+    }
+    const std::string caption =
+        "Sprite " + std::to_string(sprite) + (hd ? " (HD)" : " (SD)") + ": " +
+        std::to_string(picture.width) + "x" + std::to_string(picture.height) + " pixels from " +
+        std::to_string(box[0]) + "," + std::to_string(box[1]) + " of its " +
+        std::to_string(data.picture.width) + "x" + std::to_string(data.picture.height) +
+        " picture, shown " + std::to_string(scale) + "x; the checker is outside its shape.";
+    return json{{"content", json::array({textContent(caption),
+                                         imageContent(scaled(shapedPicture(picture, shape),
+                                                             scale))})}};
+}
+
+json backgroundImage(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    const long long background = arguments.at("background").get<long long>();
+    if (background < 0 || background >= static_cast<long long>(project.backgroundCount)) {
+        throw ToolError("Background " + std::to_string(background) +
+                        " does not exist; the project has " +
+                        std::to_string(project.backgroundCount) + ".");
+    }
+    const bool hd = arguments.value("plane", std::string("sd")) == "hd";
+    const int scale = static_cast<int>(std::clamp(arguments.value("scale", 4LL), 1LL, 8LL));
+    const Plane<uint16_t> picture = editor.backgroundPicture(static_cast<uint32_t>(background), hd);
+    if (picture.empty()) {
+        throw ToolError("Background " + std::to_string(background) + " has no " +
+                        (hd ? "HD" : "SD") + " picture.");
+    }
+    return json{{"content",
+                 json::array({textContent("Background " + std::to_string(background) + " (" +
+                                          std::to_string(picture.width) + "x" +
+                                          std::to_string(picture.height) + ", shown " +
+                                          std::to_string(scale) + "x)."),
+                              imageContent(scaled(colorizedPicture(picture), scale))})}};
+}
+
+// ---- Proposing pictures ------------------------------------------------------------------
+
+// The frames a tool names: frames, or a section's, or (if allIfNone) every frame.
+std::vector<uint32_t> framesOf(const Snapshot& snapshot, const json& arguments, bool allIfNone)
+{
+    std::vector<uint32_t> frames;
+    if (arguments.contains("section")) {
+        const std::string name = arguments["section"].get<std::string>();
+        uint32_t section = CDMDPI_NONE;
+        for (uint32_t index = 0; index < snapshot.sections.size(); ++index) {
+            if (snapshot.sections[index].name == name) {
+                section = index;
+            }
+        }
+        if (section == CDMDPI_NONE) {
+            throw ToolError("There is no section '" + name + "'.");
+        }
+        for (uint32_t frame = 0; frame < snapshot.frames.size(); ++frame) {
+            if (snapshot.frames[frame].section == section) {
+                frames.push_back(frame);
+            }
+        }
+    }
+    for (const json& value : arguments.value("frames", json::array())) {
+        const long long frame = value.get<long long>();
+        if (frame < 0 || frame >= static_cast<long long>(snapshot.frames.size())) {
+            throw ToolError("Frame " + std::to_string(frame) + " does not exist.");
+        }
+        frames.push_back(static_cast<uint32_t>(frame));
+    }
+    if (frames.empty() && allIfNone) {
+        for (uint32_t frame = 0; frame < snapshot.frames.size(); ++frame) {
+            frames.push_back(frame);
+        }
+    }
+    std::sort(frames.begin(), frames.end());
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
+}
+
+// Opens the review window; a ToolError when it cannot open.
+void review(const Editor& editor, const std::string& title, const std::string& undoName,
+            const std::vector<ProposedPicture>& pictures)
+{
+    if (pictures.empty()) {
+        throw ToolError("Nothing to propose: no picture would change.");
+    }
+    if (!editor.reviewPictures(title, undoName, pictures)) {
+        throw ToolError("The editor did not open the review window (the plugin's review window "
+                        "may still be open: the author closes it first).");
+    }
+}
+
+json colorizeFromReference(const Editor& editor, const json& arguments)
+{
+    const Snapshot snapshot = requireSnapshot(editor, false);
+    const uint32_t reference = requireFrame(snapshot.project, json{{"frame", arguments.at("reference")}});
+    std::vector<uint32_t> targets = framesOf(snapshot, arguments, false);
+    targets.erase(std::remove(targets.begin(), targets.end(), reference), targets.end());
+    if (targets.empty()) {
+        throw ToolError("Name the frames to colorize (frames or section).");
+    }
+    CarryChoices choices;
+    const std::string leftover = arguments.value("leftover", std::string("nearby"));
+    choices.leftover = leftover == "keep"     ? Leftover::Keep
+                       : leftover == "colors" ? Leftover::Colors
+                       : leftover == "nearby" ? Leftover::Nearby
+                                              : throw ToolError("leftover is nearby, colors or "
+                                                                "keep, not '" + leftover + "'.");
+    choices.radius = static_cast<int>(std::clamp(arguments.value("radius", 4LL), 1LL, 32LL));
+    for (const auto& [shade, color] : arguments.value("colors", json::object()).items()) {
+        choices.shadeColors[static_cast<uint8_t>(std::stoi(shade))] =
+            rgb565From(color.get<std::string>());
+    }
+    const std::vector<uint32_t> all = [&] {
+        std::vector<uint32_t> frames = targets;
+        frames.insert(frames.begin(), reference);
+        return frames;
+    }();
+    const std::vector<Plane<uint16_t>> colorized = editor.colorizedFrames(all);
+    std::vector<ProposedPicture> pictures;
+    std::ostringstream text;
+    text << "Colors of frame " << reference << " carried where the original is the same; "
+         << "leftover pixels (" << leftover << "):\n"
+         << "frame | same | leftover | kept own color | changed\n";
+    std::vector<std::pair<uint32_t, CarryResult>> results;
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        CarryResult result = carryColors(snapshot.originals[reference], colorized[0],
+                                         snapshot.originals[targets[index]],
+                                         colorized[index + 1], choices);
+        if (result.pixels.empty()) {
+            throw ToolError("Frame " + std::to_string(targets[index]) +
+                            " has no colorized picture of the reference's size.");
+        }
+        const auto changed = static_cast<uint32_t>(
+            std::count(result.write.begin(), result.write.end(), uint8_t{1}));
+        text << targets[index] << " | " << result.same << " | " << result.leftover << " | "
+             << result.unresolved << " | " << changed << '\n';
+        if (changed) {
+            ProposedPicture picture;
+            picture.index = targets[index];
+            picture.pixels = result.pixels;
+            picture.write = result.write;
+            picture.label = "Frame " + std::to_string(targets[index]) + " like " +
+                            std::to_string(reference);
+            pictures.push_back(std::move(picture));
+        }
+        results.emplace_back(targets[index], std::move(result));
+    }
+    if (arguments.value("review", false)) {
+        review(editor, "Colors of frame " + std::to_string(reference),
+               arguments.value("name", "Colors of frame " + std::to_string(reference)), pictures);
+        text << "The editor's review window shows " << pictures.size()
+             << " pictures; the author applies those they want as one undo step.";
+        return json{{"content", json::array({textContent(text.str())})}};
+    }
+    // A preview: per frame (at most 6) now, proposed, and the leftover pixels in magenta.
+    json content = json::array({textContent(text.str() +
+                                            "Preview per frame: now | proposed | leftover pixels "
+                                            "(magenta). Nothing changed; review: true opens the "
+                                            "editor's review window.")});
+    for (std::size_t index = 0; index < results.size() && index < 6; ++index) {
+        const auto& [frame, result] = results[index];
+        const Plane<uint16_t>& now = colorized[index + 1];
+        Plane<uint16_t> proposed = now;
+        proposed.pixels = result.pixels;
+        Picture marks = colorizedPicture(proposed);
+        for (uint32_t y = 0; y < now.height; ++y) {
+            for (uint32_t x = 0; x < now.width; ++x) {
+                if (result.leftoverMask[static_cast<std::size_t>(y) * now.width + x]) {
+                    marks.set(static_cast<int>(x), static_cast<int>(y), 255, 0, 255);
+                }
+            }
+        }
+        content.push_back(textContent("Frame " + std::to_string(frame) + ":"));
+        content.push_back(imageContent(scaled(colorizedPicture(now), 3)));
+        content.push_back(imageContent(scaled(colorizedPicture(proposed), 3)));
+        content.push_back(imageContent(scaled(marks, 3)));
+    }
+    return json{{"content", content}};
+}
+
+// Pictures the assistant drew: patches of rows over a frame's, background's or sprite's
+// picture, a palette character per pixel; proposed in the review window.
+json proposePictures(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    std::vector<ProposedPicture> pictures;
+    for (const json& item : arguments.at("pictures")) {
+        const std::string kind = item.value("kind", std::string("frame"));
+        const long long index = item.at("index").get<long long>();
+        const bool hd = item.value("plane", std::string("sd")) == "hd";
+        ProposedPicture picture;
+        Plane<uint16_t> now;
+        if (kind == "frame") {
+            picture.kind = CDMDPI_PICTURE_FRAME;
+            requireFrame(project, json{{"frame", index}});
+            now = editor.colorized(static_cast<uint32_t>(index), hd);
+        } else if (kind == "background") {
+            picture.kind = CDMDPI_PICTURE_BACKGROUND;
+            if (index < 0 || index >= static_cast<long long>(project.backgroundCount)) {
+                throw ToolError("Background " + std::to_string(index) + " does not exist.");
+            }
+            now = editor.backgroundPicture(static_cast<uint32_t>(index), hd);
+        } else if (kind == "sprite") {
+            picture.kind = CDMDPI_PICTURE_SPRITE;
+            if (index < 0 || index >= static_cast<long long>(project.spriteCount)) {
+                throw ToolError("Sprite " + std::to_string(index) + " does not exist.");
+            }
+            now = editor.sprite(static_cast<uint32_t>(index), hd).picture;
+        } else {
+            throw ToolError("kind is frame, background or sprite, not '" + kind + "'.");
+        }
+        if (now.empty()) {
+            throw ToolError("The " + kind + " " + std::to_string(index) + " has no " +
+                            (hd ? "HD" : "SD") + " picture to draw on.");
+        }
+        std::map<char, uint16_t> palette;
+        for (const auto& [key, color] : item.at("palette").items()) {
+            if (key.size() != 1 || key[0] == '.') {
+                throw ToolError("Palette keys are single characters other than '.'.");
+            }
+            palette[key[0]] = rgb565From(color.get<std::string>());
+        }
+        picture.index = static_cast<uint32_t>(index);
+        picture.hd = hd;
+        picture.pixels = now.pixels;
+        picture.write.assign(now.pixels.size(), 0);
+        for (const json& patch : item.at("patches")) {
+            const int x0 = patch.value("x", 0);
+            const int y0 = patch.value("y", 0);
+            int y = y0;
+            for (const json& row : patch.at("rows")) {
+                const std::string line = row.get<std::string>();
+                for (std::size_t column = 0; column < line.size(); ++column) {
+                    const int x = x0 + static_cast<int>(column);
+                    if (line[column] == '.' || x < 0 || y < 0 ||
+                        x >= static_cast<int>(now.width) || y >= static_cast<int>(now.height)) {
+                        continue;
+                    }
+                    const auto color = palette.find(line[column]);
+                    if (color == palette.end()) {
+                        throw ToolError(std::string("The character '") + line[column] +
+                                        "' is not in the palette.");
+                    }
+                    const std::size_t at = static_cast<std::size_t>(y) * now.width + x;
+                    picture.pixels[at] = color->second;
+                    picture.write[at] = 1;
+                }
+                ++y;
+            }
+        }
+        picture.label = item.value("label", std::string());
+        pictures.push_back(std::move(picture));
+    }
+    review(editor, arguments.value("title", std::string("Proposed pictures")),
+           arguments.value("name", std::string("Proposed pictures")), pictures);
+    return json{{"content",
+                 json::array({textContent("The editor's review window shows " +
+                                          std::to_string(pictures.size()) +
+                                          " pictures; the author applies those they want as one "
+                                          "undo step.")})}};
+}
+
+// ---- Analyses ----------------------------------------------------------------------------
+
+json varyingRegionsTool(const Editor& editor, const json& arguments)
+{
+    const Snapshot snapshot = requireSnapshot(editor, true);
+    const std::vector<uint32_t> frames = framesOf(snapshot, arguments, false);
+    if (frames.size() < 2) {
+        throw ToolError("Name at least two frames (frames or section) that show the same scene.");
+    }
+    std::vector<Plane<uint8_t>> originals;
+    for (uint32_t frame : frames) {
+        originals.push_back(snapshot.originals[frame]);
+    }
+    const std::vector<VaryingRegion> regions =
+        varyingRegions(originals, static_cast<int>(std::clamp(arguments.value("gap", 1LL), 0LL, 8LL)));
+    std::ostringstream text;
+    text << "Where the originals of " << frames.size() << " frames differ (x, y, width, height; "
+         << "varying pixels; distinct contents; grows to the left like a score), and how the "
+         << "frames' comparison masks and dynamic zones cover it:\n";
+    for (const VaryingRegion& region : regions) {
+        uint32_t maskedFrames = 0;
+        uint32_t dynamicFrames = 0;
+        for (uint32_t frame : frames) {
+            const ColorizingDMDFrameInfo& info = snapshot.frames[frame];
+            bool masked = info.comparisonMask < snapshot.comparisonMasks.size();
+            const Plane<uint8_t>* mask =
+                masked ? &snapshot.comparisonMasks[info.comparisonMask] : nullptr;
+            const Plane<uint8_t>& zones = snapshot.dynamicMasks[frame];
+            bool dynamic = !zones.empty();
+            for (int y = region.y0; y < region.y1 && (masked || dynamic); ++y) {
+                for (int x = region.x0; x < region.x1; ++x) {
+                    if (masked && !mask->at(static_cast<uint32_t>(x), static_cast<uint32_t>(y))) {
+                        masked = false;
+                    }
+                    if (dynamic) {
+                        const uint32_t sx = zones.width / snapshot.project.originalWidth;
+                        const uint32_t sy = zones.height / snapshot.project.originalHeight;
+                        if (zones.at(static_cast<uint32_t>(x) * sx, static_cast<uint32_t>(y) * sy) ==
+                            255) {
+                            dynamic = false;
+                        }
+                    }
+                }
+            }
+            maskedFrames += masked ? 1 : 0;
+            dynamicFrames += dynamic ? 1 : 0;
+        }
+        text << region.x0 << ", " << region.y0 << ", " << region.x1 - region.x0 << ", "
+             << region.y1 - region.y0 << "; " << region.varying << " varying; "
+             << region.contents << " contents" << (region.growsLeft ? "; grows left" : "")
+             << "; ignored by the mask in " << maskedFrames << "/" << frames.size()
+             << " frames, dynamic in " << dynamicFrames << "/" << frames.size() << '\n';
+    }
+    if (regions.empty()) {
+        text << "(the originals are all equal)\n";
+    }
+    return json{{"content", json::array({textContent(text.str())})}};
+}
+
+json spriteCandidatesTool(const Editor& editor, const json& arguments)
+{
+    const Snapshot snapshot = requireSnapshot(editor, false);
+    const std::vector<uint32_t> frames = framesOf(snapshot, arguments, true);
+    std::vector<Plane<uint8_t>> originals;
+    for (uint32_t frame : frames) {
+        originals.push_back(snapshot.originals[frame]);
+    }
+    const std::vector<SpriteCandidate> candidates = spriteCandidates(
+        originals, static_cast<uint32_t>(std::max(1LL, arguments.value("min_pixels", 6LL))),
+        static_cast<uint32_t>(std::max(1LL, arguments.value("min_frames", 3LL))),
+        static_cast<uint32_t>(std::max(1LL, arguments.value("min_positions", 2LL))));
+    const std::size_t limit =
+        static_cast<std::size_t>(std::clamp(arguments.value("limit", 20LL), 1LL, 100LL));
+    std::ostringstream text;
+    text << candidates.size() << " patterns of lit pixels recur alone at different places in "
+         << frames.size() << " frames (the most frequent first; letters of a font recur too):\n";
+    json content = json::array();
+    for (std::size_t index = 0; index < candidates.size() && index < limit; ++index) {
+        const SpriteCandidate& candidate = candidates[index];
+        text << "\ncandidate " << index << ": " << candidate.width << "x" << candidate.height
+             << ", in " << candidate.frames << " frames at " << candidate.positions
+             << " positions; first places:";
+        for (std::size_t place = 0; place < candidate.places.size() && place < 6; ++place) {
+            const auto& at = candidate.places[place];
+            text << " frame " << frames[at.frame] << " at " << at.x << "," << at.y << ";";
+        }
+        Plane<uint8_t> shades;
+        shades.width = candidate.width;
+        shades.height = candidate.height;
+        shades.pixels = candidate.shades;
+        text << '\n' << originalText(shades, true);
+    }
+    content.push_back(textContent(text.str()));
+    return json{{"content", content}};
+}
+
+json maskMergesTool(const Editor& editor, const json& arguments)
+{
+    const Snapshot snapshot = requireSnapshot(editor, false);
+    const std::vector<MaskMerge> merges = maskMerges(
+        snapshot, std::clamp(arguments.value("min_similarity", 0.5), 0.0, 1.0),
+        static_cast<uint32_t>(std::clamp(arguments.value("limit", 200LL), 1LL, 2000LL)));
+    std::ostringstream text;
+    std::size_t safe = 0;
+    for (const MaskMerge& merge : merges) {
+        safe += merge.conflicts.empty() ? 1 : 0;
+    }
+    text << merges.size() << " pairs of masks that ignore much the same were checked against "
+         << "every frame; " << safe << " can be merged without a frame catching another it told "
+         << "apart before (apply with the change merge_masks; each saves a hash per incoming "
+         << "frame). Merging only checks the project's frames: try it with "
+         << "try_identification_changes on sequences of the game too.\n";
+    for (const MaskMerge& merge : merges) {
+        text << "keep " << merge.keep << ", drop " << merge.drop << " (similarity "
+             << static_cast<int>(merge.similarity * 100) << "%, frames "
+             << framesText(merge.frames) << "): ";
+        if (merge.conflicts.empty()) {
+            text << "safe\n";
+        } else {
+            text << merge.conflicts.size() << " new catches, e.g.";
+            for (std::size_t index = 0; index < merge.conflicts.size() && index < 3; ++index) {
+                text << " frame " << merge.conflicts[index].first << " would catch "
+                     << merge.conflicts[index].second << ";";
+            }
+            text << '\n';
+        }
+    }
+    return json{{"content", json::array({textContent(text.str())})}};
+}
+
 // The arguments the retheming tools share.
 json choiceProperties()
 {
@@ -1684,7 +2402,19 @@ json changesSchema()
          "background_mask and background_image (default true): Create HD for the frames "
          "without HD. op create_sprite_hd: sprite, filter. op delete_frames: frames or "
          "section; the frames behind move down for later changes. op set_section: frame, name "
-         "(names the section starting there or adds one). op delete_section: name."},
+         "(names the section starting there or adds one). op delete_section: name. "
+         "Editor API 9, in projects of 128x32 ROM frames: op create_scene: frames (made "
+         "into the scene's frames, as add_frame makes them, group by group: a multiple of "
+         "groups), name, scene (its PUP trigger ID, 50000-61999; default the lowest free), "
+         "groups (default 1), duration_ms (each frame, default 33), repeat (0 once, 1 loop, "
+         "2-255 times), finish (keep_last, black, previous), auto_start_seconds, flags "
+         "(interruptable, immediate_start, random_group, background, only_dynamic, "
+         "replace_black, resume, back_and_forth, start_with_next_frame (editor API 14)); the "
+         "new frames are appended, the frames given stay. op set_frame_scene: frame, scene "
+         "(ID or null): the scene the frame starts. Editor API 13: op set_frame_duration: "
+         "frames or section, duration_ms (null: a scene frame takes the scene's again). op "
+         "merge_masks: keep, drop (masks): keep ignores what both ignore and the frames of "
+         "drop use it, as mask_merges proposes."},
         {"items",
          {{"type", "object"},
           {"properties",
@@ -1693,7 +2423,17 @@ json changesSchema()
               {"enum", {"set_comparison", "add_mask", "set_mask", "set_dynamic_zones",
                         "set_dynamic_colors", "copy_dynamic", "add_frame",
                         "move_frames", "create_hd", "create_sprite_hd", "delete_frames",
-                        "set_section", "delete_section"}}}},
+                        "set_section", "delete_section", "create_scene", "set_frame_scene",
+                        "set_frame_duration", "merge_masks"}}}},
+            {"keep", {{"type", "integer"}}},
+            {"drop", {{"type", "integer"}}},
+            {"scene", {{"type", {"integer", "null"}}}},
+            {"groups", {{"type", "integer"}}},
+            {"duration_ms", {{"type", {"integer", "null"}}}},
+            {"repeat", {{"type", "integer"}}},
+            {"finish", {{"type", "string"}, {"enum", {"keep_last", "black", "previous"}}}},
+            {"auto_start_seconds", {{"type", "integer"}}},
+            {"flags", {{"type", "array"}, {"items", {{"type", "string"}}}}},
             {"filter", {{"type", "string"}}},
             {"section", {{"type", "string"}}},
             {"name", {{"type", "string"}}},
@@ -1756,13 +2496,14 @@ json toolList()
           "Pictures of a frame, enlarged with a grid so pixels can be counted. Views: "
           "original_and_colorized (default), original (the ROM frame in gray, one gray per "
           "shade), colorized, comparison_mask (the pixels its mask ignores in magenta), dynamic "
-          "(the dynamic zones, one label color per set, over the original)."},
+          "(the dynamic zones, one label color per set, over the original), background (where "
+          "the frame's background shows through, in cyan, and the background)."},
          {"inputSchema",
           schema({{"frame", {{"type", "integer"}, {"description", "Frame index"}}},
                   {"view",
                    {{"type", "string"},
                     {"enum", {"original_and_colorized", "original", "colorized",
-                              "comparison_mask", "dynamic"}}}},
+                              "comparison_mask", "dynamic", "background"}}}},
                   {"plane",
                    {{"type", "string"},
                     {"enum", {"sd", "hd"}},
@@ -1927,6 +2668,134 @@ json toolList()
                     {"items", {{"type", "integer"}}},
                     {"description", "Frames to select; default the shown one"}}}},
                  json::array({"frame"}))}},
+        {{"name", "run_editor_actions"},
+         {"description",
+          "Runs the editor's own Edit menu helpers (editor API 12) on the frame shown, the "
+          "selected frames and the canvas's pixel selection, with the author's draw color and "
+          "dynamic set: each an undo step of the editor's, as from the menu. Only after the "
+          "author agreed. Actions: select-all, select-none, invert-selection, undo-selection, "
+          "redo-selection, selection-from-background-mask, mirror-selection-horizontally, "
+          "mirror-selection-vertically, copy, black-original-to-black, remove-dynamic-zones, "
+          "assign-dynamic-set, dynamic-to-static, shadow-<direction> and grow-<direction> "
+          "(direction: all-around, all-around-stern-style, left, bottom-left, bottom, "
+          "bottom-right, right, top-right, top, top-left). The pixel selection can only be made "
+          "with the selection actions; the author's own selection is used otherwise."},
+         {"inputSchema",
+          schema({{"actions",
+                   {{"type", "array"},
+                    {"items", {{"type", "string"}}},
+                    {"description", "The actions, in order; stops at the first not run"}}},
+                  {"frame",
+                   {{"type", "integer"},
+                    {"description", "Show this frame first; default the one shown"}}},
+                  {"select",
+                   {{"type", "array"},
+                    {"items", {{"type", "integer"}}},
+                    {"description", "With frame: the frames to select"}}}},
+                 json::array({"actions"}))}},
+        {{"name", "list_sprites_and_backgrounds"},
+         {"description",
+          "Every sprite (the size and place of its SD shape, whether it has HD, the frames "
+          "looking for it) and every background (the frames that have it), with the ones the "
+          "author has open."},
+         {"inputSchema", schema(json::object())}},
+        {{"name", "get_sprite_image"},
+         {"description",
+          "A sprite's picture, cut to its shape (a checker outside it), enlarged with a grid."},
+         {"inputSchema",
+          schema({{"sprite", {{"type", "integer"}}},
+                  {"plane", {{"type", "string"}, {"enum", {"sd", "hd"}}}},
+                  {"scale", {{"type", "integer"}, {"description", "1 to 8, default 6"}}}},
+                 json::array({"sprite"}))}},
+        {{"name", "get_background_image"},
+         {"description", "A background's picture, enlarged with a grid."},
+         {"inputSchema",
+          schema({{"background", {{"type", "integer"}}},
+                  {"plane", {{"type", "string"}, {"enum", {"sd", "hd"}}}},
+                  {"scale", {{"type", "integer"}, {"description", "1 to 8, default 4"}}}},
+                 json::array({"background"}))}},
+        {{"name", "colorize_from_reference"},
+         {"description",
+          "Colorize a set of static frames: the colors of a reference frame the author painted "
+          "go to the frames named wherever their original equals the reference's; the pixels "
+          "where it differs (leftover) get, with leftover nearby (default), the color the "
+          "reference gives that shade nearby (radius original pixels, default 4) or anywhere, "
+          "with leftover colors the color given per shade (colors: {\"3\": \"#rrggbb\"}), "
+          "with keep their own. Without review: a table and a preview of up to 6 frames (now, "
+          "proposed, leftover in magenta), nothing changed. With review: true the editor's "
+          "review window opens, and the author applies the pictures they want as one undo step. "
+          "SD plane; Create HD makes the HD from it."},
+         {"inputSchema",
+          schema({{"reference", {{"type", "integer"}}},
+                  {"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+                  {"section", {{"type", "string"}}},
+                  {"leftover", {{"type", "string"}, {"enum", {"nearby", "colors", "keep"}}}},
+                  {"radius", {{"type", "integer"}}},
+                  {"colors", {{"type", "object"}}},
+                  {"review", {{"type", "boolean"}}},
+                  {"name", {{"type", "string"}, {"description", "The undo step's name"}}}},
+                 json::array({"reference"}))}},
+        {{"name", "propose_pictures"},
+         {"description",
+          "Pictures you drew, proposed in the editor's review window (the author applies those "
+          "they want as one undo step): per picture kind (frame, background, sprite), index, "
+          "plane (sd, hd), a palette ({\"a\": \"#rrggbb\", ...}, single characters) and "
+          "patches [{x, y, rows}] of palette characters over the current picture, '.' keeps a "
+          "pixel. For fixes the author asked for: a stray pixel, a missing outline, a color "
+          "detail."},
+         {"inputSchema",
+          schema({{"pictures",
+                   {{"type", "array"},
+                    {"items",
+                     {{"type", "object"},
+                      {"properties",
+                       {{"kind", {{"type", "string"}, {"enum", {"frame", "background", "sprite"}}}},
+                        {"index", {{"type", "integer"}}},
+                        {"plane", {{"type", "string"}, {"enum", {"sd", "hd"}}}},
+                        {"palette", {{"type", "object"}}},
+                        {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+                        {"label", {{"type", "string"}}}}},
+                      {"required", {"index", "palette", "patches"}}}}}},
+                  {"title", {{"type", "string"}}},
+                  {"name", {{"type", "string"}, {"description", "The undo step's name"}}}},
+                 json::array({"pictures"}))}},
+        {{"name", "varying_regions"},
+         {"description",
+          "Identify dynamic parts: where the originals of frames of one scene differ (a "
+          "section, or frames), grouped into regions, with how many contents each shows, "
+          "whether it grows to the left like a score, and in how many of the frames the "
+          "comparison mask ignores it and dynamic zones cover it. Then judge what each is "
+          "(score, ball, player, credits): a score needs a mask sized for its longest value and "
+          "dynamic zones; never mask a player or ball number whose frames must stay apart."},
+         {"inputSchema",
+          schema({{"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+                  {"section", {{"type", "string"}}},
+                  {"gap", {{"type", "integer"}, {"description", "Pixels between parts of one "
+                                                                "region, 0 to 8, default 1"}}}})}},
+        {{"name", "sprite_candidates"},
+         {"description",
+          "Identify possible sprites: patterns of lit original pixels standing alone that "
+          "recur at different positions (frames or section, default all frames), with where "
+          "they lie and their shades as text. Judge which are objects worth a sprite (a ball, a "
+          "character) and which are coincidences (letters of a font)."},
+         {"inputSchema",
+          schema({{"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+                  {"section", {{"type", "string"}}},
+                  {"min_pixels", {{"type", "integer"}, {"description", "Default 6"}}},
+                  {"min_frames", {{"type", "integer"}, {"description", "Default 3"}}},
+                  {"min_positions", {{"type", "integer"}, {"description", "Default 2"}}},
+                  {"limit", {{"type", "integer"}, {"description", "1 to 100, default 20"}}}})}},
+        {{"name", "mask_merges"},
+         {"description",
+          "Optimize masks for reuse: pairs of comparison masks that ignore much the same, each "
+          "checked against every frame of the project for a frame that would catch another it "
+          "told apart before. Safe ones can be applied with the change merge_masks; fewer masks "
+          "mean fewer hashes for libserum per incoming frame."},
+         {"inputSchema",
+          schema({{"min_similarity",
+                   {{"type", "number"},
+                    {"description", "0 to 1, default 0.5 (a mask inside the other always)"}}},
+                  {"limit", {{"type", "integer"}, {"description", "Pairs checked, default 200"}}}})}},
     });
 }
 
@@ -1984,6 +2853,33 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
         if (name == "show_frames") {
             return showFrames(editor, arguments);
         }
+        if (name == "run_editor_actions") {
+            return runEditorActions(editor, arguments);
+        }
+        if (name == "list_sprites_and_backgrounds") {
+            return spritesAndBackgrounds(editor);
+        }
+        if (name == "get_sprite_image") {
+            return spriteImage(editor, arguments);
+        }
+        if (name == "get_background_image") {
+            return backgroundImage(editor, arguments);
+        }
+        if (name == "colorize_from_reference") {
+            return colorizeFromReference(editor, arguments);
+        }
+        if (name == "propose_pictures") {
+            return proposePictures(editor, arguments);
+        }
+        if (name == "varying_regions") {
+            return varyingRegionsTool(editor, arguments);
+        }
+        if (name == "sprite_candidates") {
+            return spriteCandidatesTool(editor, arguments);
+        }
+        if (name == "mask_merges") {
+            return maskMergesTool(editor, arguments);
+        }
         throw ToolError("Unknown tool '" + name + "'.");
     } catch (const ToolError& error) {
         return json{{"content", json::array({textContent(error.what())})}, {"isError", true}};
@@ -2033,7 +2929,25 @@ std::string serverInstructions()
            "changes create_hd and create_sprite_hd make it (scale2x keeps the colors), "
            "delete_frames removes frames, set_section and delete_section organize the frame "
            "list (frames added for missing ROM frames get a section of their own). Propose, "
-           "try and apply them as the other changes.";
+           "try and apply them as the other changes.\n\n"
+           "Colorizing: authors paint one frame of a scene, the others show the same picture "
+           "with small differences. colorize_from_reference carries the painted frame's colors "
+           "to them and fills the pixels whose original differs from what the reference does "
+           "with that shade nearby; preview it, then open the review window (review: true), "
+           "where the author applies what they want. propose_pictures proposes small drawn "
+           "fixes the same way. Sprites and backgrounds: list_sprites_and_backgrounds, "
+           "get_sprite_image, get_background_image and the background view of "
+           "get_frame_image.\n\n"
+           "Analyses: varying_regions finds what varies in the frames of a scene (score, ball, "
+           "player, credits), with how the masks and dynamic zones cover it; "
+           "sprite_candidates finds patterns that recur at other places (objects for sprites, "
+           "or letters); mask_merges finds comparison masks that can be one without frames "
+           "catching each other (the change merge_masks). Judge the results and propose.\n\n"
+           "Scenes (editor API 9, 13, 14): a scene is frames played on a PUP trigger; the "
+           "change create_scene makes one of project frames (group by group), set_frame_scene "
+           "makes a frame start it, set_frame_duration times the frames of an animation. The "
+           "editor's own Edit menu helpers (shadows, grow selection, dynamic to static) run with "
+           "run_editor_actions (editor API 12).";
 }
 
 }  // namespace aiassist

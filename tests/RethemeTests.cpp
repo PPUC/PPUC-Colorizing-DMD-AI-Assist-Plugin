@@ -221,6 +221,7 @@ void testChoices()
 }  // namespace
 
 void runIdentifyTests();
+void runAnalysisTests();
 
 int main()
 {
@@ -231,5 +232,6 @@ int main()
     testChoices();
     std::cout << "retheme tests passed\n";
     runIdentifyTests();
+    runAnalysisTests();
     return 0;
 }
