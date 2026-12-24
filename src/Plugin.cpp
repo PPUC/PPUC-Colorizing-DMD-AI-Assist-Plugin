@@ -123,6 +123,29 @@ void MSGPIAPI onConnectionEntry(void*)
     }
 }
 
+// The author wants to be asked about the project's license, also after declining.
+void MSGPIAPI onTermsEntry(void*)
+{
+    const char* text = nullptr;
+    switch (g_editorApi->RequestReleaseTerms(g_endpoint, 1)) {
+    case CDMDPI_TERMS_FIXED:
+        text = "AI Assist may change this project: its license is PPUC-CL-1.0-PDO, its exports "
+               "are signed, and both are fixed.";
+        break;
+    case CDMDPI_TERMS_NO_KEY:
+        text = "AI Assist needs your signing key with a certificate. Create or import it under "
+               "Settings -> Signing.";
+        break;
+    case CDMDPI_TERMS_REFUSED:
+        text = "The project's license cannot be fixed now: no project is open, or in a team "
+               "project a member is changing the settings.";
+        break;
+    default:
+        return;
+    }
+    g_editorApi->ShowMessage(g_endpoint, "AI Assist", text);
+}
+
 }  // namespace
 
 MSGPI_EXPORT void MSGPIAPI AIAssistPluginLoad(const uint32_t endpointId, const MsgPluginAPI* api)
@@ -173,6 +196,10 @@ MSGPI_EXPORT void MSGPIAPI AIAssistPluginLoad(const uint32_t endpointId, const M
     log(LPI_LVL_INFO, "MCP endpoint at http://127.0.0.1:" + std::to_string(g_server->port()) +
                           "/mcp (Plugins -> AI Assist: Connection... shows how to connect)");
     g_editorApi->AddMenuEntry(endpointId, "AI Assist: Connection...", &onConnectionEntry, nullptr);
+    if (g_editorApi->version >= 16) {
+        g_editorApi->AddMenuEntry(endpointId, "AI Assist: Allow Changes to This Project...",
+                                  &onTermsEntry, nullptr);
+    }
 }
 
 MSGPI_EXPORT void MSGPIAPI AIAssistPluginUnload()

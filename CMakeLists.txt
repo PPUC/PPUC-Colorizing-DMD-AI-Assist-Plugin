@@ -93,7 +93,8 @@ if(BUILD_TESTING)
     add_executable(aiassist_tests tests/RethemeTests.cpp src/Retheme.cpp
         tests/IdentifyTests.cpp src/Identify.cpp
         tests/AnalysisTests.cpp src/Analysis.cpp
-        tests/ProposalTests.cpp src/Proposal.cpp)
+        tests/ProposalTests.cpp src/Proposal.cpp
+        tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE
         "${COLORIZINGDMD_DIR}/plugin-api"

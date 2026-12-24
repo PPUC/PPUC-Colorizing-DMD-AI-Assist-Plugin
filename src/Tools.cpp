@@ -3614,9 +3614,68 @@ json toolList()
     });
 }
 
+// Every tool needs an author who can sign (Settings -> Signing).
+void requireSigningKey(const Editor& editor)
+{
+    if (editor.apiVersion() < 16) {
+        throw ToolError("AI Assist needs an editor with API version 16; this one has " +
+                        std::to_string(editor.apiVersion()) + ". Update the editor.");
+    }
+    if (!(editor.releaseTerms() & CDMDPI_RELEASE_CAN_SIGN)) {
+        throw ToolError("AI Assist works only with a signing key that has a certificate, and the "
+                        "author has none on this computer. Ask them to create or import the key "
+                        "in the editor under Settings -> Signing and to request the certificate "
+                        "there; then try again.");
+    }
+}
+
+// Whether the call changes the project or proposes pictures to put into it. Trying changes,
+// which takes them back, is reading.
+bool changesProject(const std::string& name, const json& arguments)
+{
+    return name == "retheme_apply" || name == "apply_identification_changes" ||
+           name == "run_editor_actions" || name == "propose_pictures" ||
+           (name == "colorize_from_reference" && arguments.value("review", false));
+}
+
+// A project is changed only when its license is PPUC-CL-1.0-PDO and it is signed, both fixed
+// by the editor with the author's consent.
+void requireReleaseTerms(const Editor& editor)
+{
+    if (editor.releaseTerms() & CDMDPI_RELEASE_FIXED) {
+        return;
+    }
+    switch (editor.requestReleaseTerms()) {
+    case CDMDPI_TERMS_FIXED:
+        return;
+    case CDMDPI_TERMS_ASKING:
+        throw ToolError("Nothing was changed yet. AI Assist changes only projects released under "
+                        "PPUC-CL-1.0-PDO and signed, and the editor is asking the author now "
+                        "whether this project may be fixed to that. Tell the author about the "
+                        "window, wait for their answer in the chat, and then call the tool again. "
+                        "The decision is theirs; do not argue for it.");
+    case CDMDPI_TERMS_DECLINED:
+        throw ToolError("Nothing was changed: the author declined to fix this project's license "
+                        "as PPUC-CL-1.0-PDO, signed. Reading and analysing still work. If they "
+                        "change their mind: Plugins -> AI Assist: Allow Changes to This "
+                        "Project... in the editor.");
+    case CDMDPI_TERMS_NO_KEY:
+        requireSigningKey(editor);
+        break;
+    default:
+        break;
+    }
+    throw ToolError("Nothing was changed: the editor cannot fix the project's license now. No "
+                    "project is open, or in a team project a member is changing the settings.");
+}
+
 json callTool(const Editor& editor, const std::string& name, const json& arguments)
 {
     try {
+        requireSigningKey(editor);
+        if (changesProject(name, arguments)) {
+            requireReleaseTerms(editor);
+        }
         if (name == "project_summary") {
             return projectSummary(editor);
         }
@@ -3723,6 +3782,11 @@ std::string serverInstructions()
            "original (the ROM's shades) and a colorized picture; comparison masks, dynamic "
            "zones, sprites and backgrounds decide how the runtime recognizes and colors frames. "
            "Look before you judge (get_frame_image), and leave artistic choices to the author.\n\n"
+           "License: every tool needs the author's signing key (Settings -> Signing), and a "
+           "project is changed only when it is released under PPUC-CL-1.0-PDO and signed. For "
+           "another project the editor asks the author before the first change and then fixes "
+           "both for good. Say so before you propose the first change to a project; whether to "
+           "agree is the author's decision alone.\n\n"
            "Retheming: to give a game a new look, the project is stripped to a template that "
            "keeps what varies (scores, bonus counts, ball, player, credits) and the frame "
            "identification: the text that varies with its labels; the rest is blacked out, "

@@ -223,6 +223,7 @@ void testChoices()
 void runIdentifyTests();
 void runAnalysisTests();
 void runProposalTests();
+void runTermsTests();
 
 int main()
 {
@@ -235,5 +236,6 @@ int main()
     runIdentifyTests();
     runAnalysisTests();
     runProposalTests();
+    runTermsTests();
     return 0;
 }

@@ -261,6 +261,25 @@ public:
     {
         m_run([&]() { reads(m_api); });
     }
+    // CDMDPI_RELEASE_... (version 16).
+    [[nodiscard]] uint32_t releaseTerms() const
+    {
+        uint32_t terms = 0;
+        if (m_api->version >= 16) {
+            m_run([&]() { terms = m_api->GetReleaseTerms(); });
+        }
+        return terms;
+    }
+    // Has the editor fix the project's license and signature; an author who declined is not
+    // asked again. Returns CDMDPI_TERMS_... (version 16).
+    [[nodiscard]] int requestReleaseTerms() const
+    {
+        int answer = CDMDPI_TERMS_REFUSED;
+        if (m_api->version >= 16) {
+            m_run([&]() { answer = m_api->RequestReleaseTerms(m_endpoint, 0); });
+        }
+        return answer;
+    }
     [[nodiscard]] bool canEdit() const { return m_api->version >= 2; }
     [[nodiscard]] bool canRunRuntime() const { return m_api->version >= 5; }
     // Whether each sprite has an HD picture.

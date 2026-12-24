@@ -211,10 +211,11 @@ rendering through libserum (Runtime view); a detection coverage report for a dum
 frames, frames matching the wrong scene, unidentified frames, as the Frame Tester does). These
 close the feedback loop the first experiment lacked.
 
-## License and signature of assisted projects (planned)
+## License and signature of assisted projects
 
-Wanted: a project edited with AI Assist is released under `PPUC-CL-1.0-PDO` and signed. Not
-built yet, and the wording has not been checked by a lawyer.
+Wanted: a project edited with AI Assist is released under `PPUC-CL-1.0-PDO` and signed.
+Built with editor API version 16 (`GetReleaseTerms`, `RequestReleaseTerms`); the wording has not
+been checked by a lawyer.
 
 **Not as terms of the plugin.** Plugin and editor are GPLv3 or later, and so is the plugin
 SDK's `MsgPlugin.h`. The GPL allows running the program without conditions (section 2), and a
@@ -227,13 +228,15 @@ that out, and the GPL allows it. Rules for what PPUC itself offers (certificates
 colorizations, membership of the tester group) are separate from the program's license and can
 ask for the same.
 
-How it could work:
+How it works:
 
 - **Key first:** AI Assist needs a signing key with a trusted certificate (`canSign()`) for
   everything. Without one it says where to get it (Settings -> Signing).
 - **Asked once per project,** before the first edit; reading asks nothing. The dialog names the
   license, that it and the signature stay fixed for this project, and what that means. Declining
-  changes nothing, and AI Assist does not edit the project.
+  changes nothing, and AI Assist does not edit the project; it is not asked again until the
+  author chooses the menu entry `Allow Changes to This Project...` or starts the editor anew.
+  The tool call does not wait for the answer: the assistant is told that the author is being asked.
 - **No question** when the project has this license and signs already: it is only locked, and a
   status line says so.
 - **Locked** are the license, `PPUC/DMD only` and `Sign the exported .cROMc`. Author, contact and
