@@ -222,6 +222,7 @@ void testChoices()
 
 void runIdentifyTests();
 void runAnalysisTests();
+void runProposalTests();
 
 int main()
 {
@@ -233,5 +234,6 @@ int main()
     std::cout << "retheme tests passed\n";
     runIdentifyTests();
     runAnalysisTests();
+    runProposalTests();
     return 0;
 }

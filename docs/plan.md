@@ -130,8 +130,30 @@ Points, ball in play, player number, credits, timers.
 - Deterministic: patterns of original pixels that recur at different positions across frames
   (translation-invariant matching), with where and how often they appear, as sprite candidates
   with detection areas.
-- Judgment: which candidates are real objects worth a sprite (a ball, a character) and which
-  are coincidences (letters of a font).
+- Judgment: which candidates are real objects (a ball, a character) and which are coincidences
+  (letters of a font), and whether a sprite is needed at all.
+
+Sprites are not the goal: they cost libserum more than dynamic zones. The order is
+
+1. a comparison mask and dynamic zones;
+2. pixels painted into the frames, where the same drawing recurs in known frames;
+3. a sprite, where a figure with colors of its own moves over a background that changes by
+   chance: no set of frames can hold the two together.
+
+### Stamps (idea, for the editor)
+
+Authors also use sprites to save work and to get the same drawing everywhere. For that a stamp
+would do: a drawing with its shape, kept in the project and set into frames. Setting it writes
+its pixels into the frame. The project remembers where it was set, so that a changed stamp can be
+set again everywhere in one step. It is never written to the cROMc and costs nothing when it
+plays. It needs a place in the project format and in the editor; nothing is built yet.
+
+### Every maker's displays
+
+Serum is the format for the DMDs of every maker and era, not only WPC. The tools go by the
+project's size (128x16 to 256x64) and shades (4, 16, 64). `dump_proposal` reads a file that is
+not tied to a maker either, but only wpc-re writes it so far, for 128x32. Dumps of 128x16 are not
+matched yet, as the editor stores those frames padded to 128x32.
 
 ### Retheming template
 

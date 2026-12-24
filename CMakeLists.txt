@@ -32,6 +32,8 @@ add_library(AIAssistPlugin MODULE
     src/Plugin.cpp
     src/Png.cpp
     src/Png.h
+    src/Proposal.cpp
+    src/Proposal.h
     src/Retheme.cpp
     src/Retheme.h
     src/Tools.cpp
@@ -90,7 +92,8 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(aiassist_tests tests/RethemeTests.cpp src/Retheme.cpp
         tests/IdentifyTests.cpp src/Identify.cpp
-        tests/AnalysisTests.cpp src/Analysis.cpp)
+        tests/AnalysisTests.cpp src/Analysis.cpp
+        tests/ProposalTests.cpp src/Proposal.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE
         "${COLORIZINGDMD_DIR}/plugin-api"

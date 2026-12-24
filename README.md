@@ -29,6 +29,9 @@ For a closed group of testers; it is not part of the editor's public releases. S
 - Analyses: what varies in the frames of a scene (`varying_regions`), patterns that recur at
   other places as sprite candidates (`sprite_candidates`), comparison masks that can be merged
   without frames catching each other (`mask_merges`, the change `merge_masks`).
+- New projects from a ROM: when wpc-re recorded the dump, it also proposes the comparison masks
+  and dynamic zones and has checked them against every recorded frame (`dump_proposal`, the
+  change `apply_dump_proposal`, one undoable step). Frames that have a mask stay as they are.
 - Scenes: scenes made of project frames, the frames that start them (needs editor API version
   9) and the frames' durations (version 13); the editor's own Edit menu helpers such as shadows
   and dynamic to static (`run_editor_actions`, version 12).
