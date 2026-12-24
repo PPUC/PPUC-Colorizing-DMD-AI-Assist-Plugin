@@ -189,12 +189,67 @@ exceptions are few sections (6% in one, 37% in another, two with dynamic zones a
 - Applied as one undoable step (editor API 2: an edit batch).
 - Later: the same from a dump without a project, finding the varying content itself.
 
+### Masks for a whole project without wpc-re (planned)
+
+`dump_proposal` needs the file wpc-re writes, so it helps only for games analyzed there. Planned
+is the same search on the open project, or on a dump, of any maker's game. Not built yet.
+
+- The search needs only the frames and what changes in each of them, not where they come from:
+  few masks shared by many frames, each checked against every frame known.
+- What changes has to be found in the frames: digits by their shape and by taking each other's
+  place, areas that change while all else stays, small dots that move. That is less certain than
+  wpc-re, which knows the score and changes one value at a time. The author has more to check.
+- Numbers are seen only as long as they were played, so zones are widened for longer ones.
+- Every display size and 4, 16 and 64 shades; no assumption about one maker's fonts.
+- The result has the form of a proposal, so showing, trying and applying it exist already.
+- It proves only that the frames of the dump are found, not all the ROM can show.
+
 ### Read and check
 
 Project summary, sections, frames with filters, masks, dynamic sets, sprites, backgrounds;
 rendering through libserum (Runtime view); a detection coverage report for a dump (identified
 frames, frames matching the wrong scene, unidentified frames, as the Frame Tester does). These
 close the feedback loop the first experiment lacked.
+
+## License and signature of assisted projects (planned)
+
+Wanted: a project edited with AI Assist is released under `PPUC-CL-1.0-PDO` and signed. Not
+built yet, and the wording has not been checked by a lawyer.
+
+**Not as terms of the plugin.** Plugin and editor are GPLv3 or later, and so is the plugin
+SDK's `MsgPlugin.h`. The GPL allows running the program without conditions (section 2), and a
+further restriction (section 10) may be removed by whoever gets it (section 7). What the program
+makes is not covered by its license either (section 2).
+
+**As a choice the author makes for the project.** The license comes from the author, who agrees
+before the first edit; the software sets it and keeps it. Whoever changes the source can take
+that out, and the GPL allows it. Rules for what PPUC itself offers (certificates, lists of
+colorizations, membership of the tester group) are separate from the program's license and can
+ask for the same.
+
+How it could work:
+
+- **Key first:** AI Assist needs a signing key with a trusted certificate (`canSign()`) for
+  everything. Without one it says where to get it (Settings -> Signing).
+- **Asked once per project,** before the first edit; reading asks nothing. The dialog names the
+  license, that it and the signature stay fixed for this project, and what that means. Declining
+  changes nothing, and AI Assist does not edit the project.
+- **No question** when the project has this license and signs already: it is only locked, and a
+  status line says so.
+- **Locked** are the license, `PPUC/DMD only` and `Sign the exported .cROMc`. Author, contact and
+  URL stay free. The settings show why they are locked. Undo does not lift the lock.
+- **The export** of a locked project is refused without a usable key, instead of being unsigned.
+- **In the editor, not in the plugin:** the lock is saved in the project, also holds without the
+  plugin, and goes along in team projects. The editor API gets a generic call for it (a plugin
+  asks for a license and signature) and stays free of anything about AI.
+
+To settle:
+
+- Projects of several authors: all of them have to agree, not only the one at the editor.
+- Projects released before under another license: copies already out keep it.
+- An older editor does not know the lock and would drop or ignore it.
+- How far a colorization made mostly by an AI is protected by copyright at all, as the license
+  rests on that.
 
 ## Knowledge instead of training
 
