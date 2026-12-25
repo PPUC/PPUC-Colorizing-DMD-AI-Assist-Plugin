@@ -24,8 +24,8 @@ needs dynamic zones over its digits to show the player's real score.
 ## Setup
 
 1. Turn on the plugin: check *AI Assist* in `Settings -> Plugins` and restart the editor.
-2. `Plugins -> AI Assist: Connection...` shows the command for Claude Code. Run it once in a
-   terminal:
+2. The `AI Assist` tab of `Settings` shows the command for Claude Code (just after the plugin was
+   checked, open `Settings` once more). Run it once in a terminal:
 
    ```sh
    claude mcp add --transport http colorizingdmd http://127.0.0.1:8975/mcp \

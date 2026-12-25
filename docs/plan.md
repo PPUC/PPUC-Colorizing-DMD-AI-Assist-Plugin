@@ -235,7 +235,8 @@ How it works:
 - **Asked once per project,** before the first edit; reading asks nothing. The dialog names the
   license, that it and the signature stay fixed for this project, and what that means. Declining
   changes nothing, and AI Assist does not edit the project; it is not asked again until the
-  author chooses the menu entry `Allow Changes to This Project...` or starts the editor anew.
+  editor starts anew; an author who changes their mind sets the license and the signature in the
+  project settings, and the next change fixes them.
   The tool call does not wait for the answer: the assistant is told that the author is being asked.
 - **No question** when the project has this license and signs already: it is only locked, and a
   status line says so.

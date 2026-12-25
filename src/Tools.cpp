@@ -3657,8 +3657,8 @@ void requireReleaseTerms(const Editor& editor)
     case CDMDPI_TERMS_DECLINED:
         throw ToolError("Nothing was changed: the author declined to fix this project's license "
                         "as PPUC-CL-1.0-PDO, signed. Reading and analysing still work. If they "
-                        "change their mind: Plugins -> AI Assist: Allow Changes to This "
-                        "Project... in the editor.");
+                        "change their mind, they choose this license and the signature in "
+                        "File -> Project Settings in the editor; then call the tool again.");
     case CDMDPI_TERMS_NO_KEY:
         requireSigningKey(editor);
         break;

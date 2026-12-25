@@ -24,6 +24,7 @@
 namespace {
 
 constexpr int kDefaultPort = 8975;
+constexpr const char* kDefaultPortText = "8975";
 
 const MsgPluginAPI* g_msgApi = nullptr;
 uint32_t g_endpoint = 0;
@@ -123,6 +124,30 @@ void MSGPIAPI onConnectionEntry(void*)
     }
 }
 
+// The plugin's tab in the editor's settings: how to connect, the port, and what changes need.
+bool setSettingsTab()
+{
+    const std::string connection =
+        g_server ? connectionText()
+                 : std::string("The endpoint could not be started: no port is free. Choose "
+                               "another one below and start the editor again.");
+    const ColorizingDMDSettingField fields[] = {
+        {"connection", connection.c_str(), CDMDPI_FIELD_NOTE, nullptr, nullptr, nullptr},
+        {"port", "Port", CDMDPI_FIELD_TEXT, kDefaultPortText, nullptr,
+         "From the next start of the editor on; the next free one if it is in use. Then connect "
+         "the assistant again, as the address changes."},
+        {"terms",
+         "AI Assist changes only projects released under PPUC-CL-1.0-PDO and signed. The editor "
+         "asks you before the first change. If you declined and change your mind, choose this "
+         "license and the signature in File -> Project Settings; AI Assist may then change the "
+         "project, and both stay fixed for it.",
+         CDMDPI_FIELD_NOTE, nullptr, nullptr, nullptr},
+    };
+    return g_editorApi->SetSettingsTab(g_endpoint, "AI Assist", fields,
+                                       sizeof(fields) / sizeof(fields[0]), nullptr, nullptr,
+                                       nullptr) != 0;
+}
+
 // The author wants to be asked about the project's license, also after declining.
 void MSGPIAPI onTermsEntry(void*)
 {
@@ -181,6 +206,10 @@ MSGPI_EXPORT void MSGPIAPI AIAssistPluginLoad(const uint32_t endpointId, const M
     } catch (const std::exception&) {
         port = kDefaultPort;
     }
+    // The author can type anything into the settings tab.
+    if (port < 1024 || port > 65535) {
+        port = kDefaultPort;
+    }
 
     g_server = std::make_unique<aiassist::McpServer>(
         [](const std::string& name, const std::string& arguments) {
@@ -191,10 +220,17 @@ MSGPI_EXPORT void MSGPIAPI AIAssistPluginLoad(const uint32_t endpointId, const M
     if (!g_server->start(port, g_token, &error)) {
         log(LPI_LVL_ERROR, "MCP endpoint not started: " + error);
         g_server.reset();
+        if (g_editorApi->version >= 17) {
+            setSettingsTab();
+        }
         return;
     }
     log(LPI_LVL_INFO, "MCP endpoint at http://127.0.0.1:" + std::to_string(g_server->port()) +
-                          "/mcp (Plugins -> AI Assist: Connection... shows how to connect)");
+                          "/mcp (Settings -> AI Assist shows how to connect)");
+    // Its own tab in the editor's settings, or menu entries in an editor older than that.
+    if (g_editorApi->version >= 17 && setSettingsTab()) {
+        return;
+    }
     g_editorApi->AddMenuEntry(endpointId, "AI Assist: Connection...", &onConnectionEntry, nullptr);
     if (g_editorApi->version >= 16) {
         g_editorApi->AddMenuEntry(endpointId, "AI Assist: Allow Changes to This Project...",

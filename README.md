@@ -17,7 +17,8 @@ For a closed group of testers; it is not part of the editor's public releases. S
   when you agree, the license and the signature are fixed for this project, also against Undo.
 - A project that has both already is not asked about; they are only fixed.
 - When you decline, the project stays as it is and AI Assist only reads it.
-  `Plugins -> AI Assist: Allow Changes to This Project...` asks again.
+  If you change your mind, choose this license and the signature in `File -> Project Settings`;
+  the next change then fixes them.
 - Agree only if everyone who worked on the colorization does.
 
 This is your decision for your colorization, not a condition of the plugin's own license.
@@ -84,14 +85,15 @@ editor commit (`COLORIZINGDMD_SHA`) and the vpinball plugin SDK the editor pins
 
 1. In the editor, check `AI Assist` under Settings -> Plugins (it loads at once and at every
    start).
-2. `Plugins -> AI Assist: Connection...` shows the address and the command for Claude Code:
+2. The `AI Assist` tab of the editor's `Settings` (in an editor with API version 16:
+   `Plugins -> AI Assist: Connection...`) shows the address and the command for Claude Code:
    `claude mcp add --transport http colorizingdmd http://127.0.0.1:8975/mcp --header
    "Authorization: Bearer <token>"`. The token is kept by the editor and stays the same.
 3. Set up your signing key under Settings -> Signing, if you have none yet.
 4. Open a project in the editor and ask Claude about it.
 
-The endpoint listens on 127.0.0.1 only (port 8975, or the next free one up to 8984) and
-answers only requests with the token.
+The endpoint listens on 127.0.0.1 only (port 8975, or the next free one up to 8984; the settings
+tab sets another) and answers only requests with the token.
 
 Tools: `project_summary`, `list_frames`, `get_frame_image` (original, colorized, comparison
 mask, dynamic zones; enlarged with a pixel grid), `get_selection`, `show_frames`,
