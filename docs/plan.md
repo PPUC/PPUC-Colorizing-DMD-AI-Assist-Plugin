@@ -189,6 +189,23 @@ exceptions are few sections (6% in one, 37% in another, two with dynamic zones a
 - Applied as one undoable step (editor API 2: an edit batch).
 - Later: the same from a dump without a project, finding the varying content itself.
 
+### DMD triggers of PUP packs
+
+A PUP pack plays its videos when the DMD shows one of its bitmaps. With the triggers in the
+colorization Serum fires them, and the PUP plugin compares no bitmaps any more.
+
+- Deterministic: the bitmaps and `triggers.pup` are read as the PUP plugin reads them, each
+  bitmap is compared with every frame inside its magenta border, and the frames that show it get
+  the trigger.
+- Judgment: what is left over. For a bitmap no frame shows, the captured picture tells which
+  frame the runtime takes for it and whether that one fires another trigger.
+- What a pack for `spagb_100` shows (147 bitmaps, 117 of them used, 7099 frames): 115 are found,
+  in 415 frames. One of the other two is in the project in darker shades. The other is missing,
+  and a frame whose mask ignores the difference would fire its neighbor's trigger. Two frames
+  show the bitmaps of two triggers each.
+- Not built: triggers for frames that only a mask makes ambiguous. They need a frame of their
+  own, which the author decides on.
+
 ### Masks for a whole project without wpc-re (planned)
 
 `dump_proposal` needs the file wpc-re writes, so it helps only for games analyzed there. Planned

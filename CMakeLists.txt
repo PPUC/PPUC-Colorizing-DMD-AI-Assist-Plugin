@@ -34,6 +34,8 @@ add_library(AIAssistPlugin MODULE
     src/Png.h
     src/Proposal.cpp
     src/Proposal.h
+    src/PupPack.cpp
+    src/PupPack.h
     src/Retheme.cpp
     src/Retheme.h
     src/Tools.cpp
@@ -94,6 +96,7 @@ if(BUILD_TESTING)
         tests/IdentifyTests.cpp src/Identify.cpp
         tests/AnalysisTests.cpp src/Analysis.cpp
         tests/ProposalTests.cpp src/Proposal.cpp
+        tests/PupPackTests.cpp src/PupPack.cpp
         tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE

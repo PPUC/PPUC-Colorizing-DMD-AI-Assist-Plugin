@@ -48,6 +48,9 @@ This is your decision for your colorization, not a condition of the plugin's own
 - New projects from a ROM: when wpc-re recorded the dump, it also proposes the comparison masks
   and dynamic zones and has checked them against every recorded frame (`dump_proposal`, the
   change `apply_dump_proposal`, one undoable step). Frames that have a mask stay as they are.
+- PUP packs: the bitmaps on which a pack plays its videos (`PupCapture/<n>.bmp`) are found in the
+  project's frames, which then fire the trigger from Serum (`pup_trigger_proposal`, the change
+  `apply_pup_triggers`, one undoable step; needs editor API version 15).
 - Scenes: scenes made of project frames, the frames that start them (needs editor API version
   9) and the frames' durations (version 13); the editor's own Edit menu helpers such as shadows
   and dynamic to static (`run_editor_actions`, version 12).
@@ -116,6 +119,26 @@ graphics always, as they are the old theme's artwork. The assistant runs the sur
 text frames nothing is kept of on contact sheets for text any game has (BONUS 12X, MULTIBALL,
 SHOOT AGAIN, PLAYER 1) to keep, looks at the frames where the rule is doubtful, shows its
 proposals, and strips the project only when you agree. One Undo takes it back; save the template under a new name.
+
+PUP packs: ask Claude to carry the DMD triggers of a pack over to the open project, and name the
+pack's folder (the one with `triggers.pup` and `PupCapture`).
+
+- **What it does:** it compares each bitmap with every frame, as the PUP plugin compares it with
+  the ROM's frames, and gives the frames that show it the trigger `D<n>`.
+- **All or nothing:** once one frame has a PUP trigger, the PUP plugin leaves the DMD triggers to
+  Serum and compares no bitmaps any more. A trigger without a frame then never fires.
+- **Bitmaps no frame shows** are listed with their pictures, with the frames that show them in
+  other shades and with what the runtime shows instead. When that is a frame of another trigger,
+  the wrong video would play: the picture needs a frame of its own.
+- **Several bitmaps in one frame:** a frame has one trigger. The lowest number is taken, as the
+  PUP plugin does; another choice is made by hand.
+- **Masks:** a frame whose mask ignores part of the bitmap's picture also fires for other content
+  there. The list names these frames and how much is ignored.
+- **Repeated triggers:** Serum fires a trigger again when a frame without it came in between, the
+  PUP plugin only after another trigger.
+
+Triggers the pack does not use are left out, and frames that have another PUP trigger keep it,
+unless you want it otherwise.
 
 Tests (no editor needed): `ctest --test-dir build`.
 

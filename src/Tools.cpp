@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -14,6 +16,7 @@
 #include "Identify.h"
 #include "Png.h"
 #include "Proposal.h"
+#include "PupPack.h"
 #include "Retheme.h"
 
 namespace aiassist {
@@ -1654,6 +1657,168 @@ std::string applyProposal(const EditSession& session, const Snapshot& snapshot,
            " frames deleted";
 }
 
+// ---- PUP packs -------------------------------------------------------------------------
+
+// A file's contents; nothing when it cannot be read or is larger than any file of a pack that
+// is read here.
+std::optional<std::string> packFile(const std::filesystem::path& path)
+{
+    constexpr std::uintmax_t kLargest = 8U << 20U;
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::ifstream file(path, std::ios::binary);
+    if (error || size > kLargest || !file) {
+        return std::nullopt;
+    }
+    return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+struct PupPack {
+    std::vector<PupBitmap> bitmaps;
+    // The triggers that play something, with their rows' descriptions.
+    std::map<uint32_t, std::vector<std::string>> played;
+    // Played triggers without a bitmap, bitmaps whose trigger plays nothing, and files that are
+    // no bitmaps, with the reason.
+    std::vector<uint32_t> withoutBitmap;
+    std::vector<uint32_t> unused;
+    std::vector<std::string> unread;
+    // PinUP compares the shades too (ExactColorMatch.txt), not only what is lit.
+    bool exactShades = false;
+};
+
+// The DMD triggers of the pack in the folder "path", or a ToolError. "triggers" takes only
+// these numbers, "inactive" also the bitmaps whose trigger plays nothing.
+PupPack pupPackFrom(const Snapshot& snapshot, const json& arguments)
+{
+    const uint32_t shades = snapshot.project.colorCount;
+    const uint32_t width = snapshot.project.originalWidth;
+    const uint32_t height = snapshot.project.originalHeight;
+    if ((shades != 4 && shades != 16) ||
+        pupView({width, height, std::vector<uint8_t>(std::size_t{width} * height, 0)}, shades)
+            .empty()) {
+        throw ToolError("The PUP plugin compares bitmaps only with ROM frames of 4 or 16 shades "
+                        "and 128x16, 128x32, 192x64 or 256x64 pixels; this project has others.");
+    }
+    const std::string given = arguments.at("path").get<std::string>();
+    const std::filesystem::path folder(
+        std::u8string(given.begin(), given.end()));
+    const auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    std::filesystem::path captures;
+    std::filesystem::path rows;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+        const std::string name = lower(entry.path().filename().string());
+        if (name == "pupcapture") {
+            captures = entry.path();
+        } else if (name == "triggers.pup") {
+            rows = entry.path();
+        }
+    }
+    if (error) {
+        throw ToolError("The folder " + given + " cannot be read.");
+    }
+    const std::optional<std::string> text =
+        rows.empty() ? std::nullopt : packFile(rows);
+    if (captures.empty() || !text) {
+        throw ToolError("The folder " + given + " is no PUP pack with DMD triggers: it needs " +
+                        "triggers.pup and the folder PupCapture. A pack's folder has the name of "
+                        "the ROM.");
+    }
+    PupPack pack;
+    pack.played = parsePupTriggers(*text);
+    std::map<uint32_t, std::filesystem::path> files;
+    static const std::regex kNumber(R"((\d{1,5})\.bmp$)", std::regex::icase);
+    for (const auto& entry : std::filesystem::directory_iterator(captures, error)) {
+        const std::string name = entry.path().filename().string();
+        std::smatch number;
+        if (std::regex_search(name, number, kNumber)) {
+            files[static_cast<uint32_t>(std::stoul(number[1].str()))] = entry.path();
+        }
+        pack.exactShades = pack.exactShades || lower(name) == "exactcolormatch.txt";
+    }
+    const std::vector<uint32_t> only = numbersFrom(arguments, "triggers");
+    const auto chosen = [&only](uint32_t trigger) {
+        return only.empty() || std::find(only.begin(), only.end(), trigger) != only.end();
+    };
+    for (uint32_t trigger : only) {
+        if (!files.count(trigger)) {
+            throw ToolError("The pack has no bitmap for D" + std::to_string(trigger) + ".");
+        }
+    }
+    for (const auto& [trigger, path] : files) {
+        if (!chosen(trigger)) {
+            continue;
+        }
+        if (!pack.played.count(trigger) && !arguments.value("inactive", false)) {
+            pack.unused.push_back(trigger);
+            continue;
+        }
+        std::string why = "cannot be read";
+        const std::optional<std::string> file = packFile(path);
+        std::optional<PupBitmap> bitmap =
+            file ? parsePupBitmap(*file, trigger, shades, why) : std::nullopt;
+        if (trigger == 0 || trigger > CDMDPI_LAST_PUP_TRIGGER) {
+            bitmap.reset();
+            why = "a frame's PUP trigger is 1 to " + std::to_string(CDMDPI_LAST_PUP_TRIGGER);
+        }
+        if (bitmap) {
+            pack.bitmaps.push_back(std::move(*bitmap));
+        } else {
+            pack.unread.push_back(path.filename().string() + ": " + why);
+        }
+    }
+    for (const auto& [trigger, names] : pack.played) {
+        if (chosen(trigger) && !files.count(trigger)) {
+            pack.withoutBitmap.push_back(trigger);
+        }
+    }
+    return pack;
+}
+
+// The change apply_pup_triggers.
+std::string applyPupTriggers(const EditSession& session, const Snapshot& snapshot,
+                             const json& change, uint32_t frameCount)
+{
+    if (frameCount != snapshot.project.frameCount) {
+        throw ToolError("apply_pup_triggers comes before changes that add or delete frames.");
+    }
+    const ColorizingDMDEditorAPI* api = session.api();
+    const PupPack pack = pupPackFrom(snapshot, change);
+    const PupMatch match =
+        matchPupBitmaps(pack.bitmaps, snapshot, change.value("other_shades", false));
+    std::set<uint32_t> triggers;
+    std::vector<uint32_t> kept;
+    uint32_t set = 0;
+    for (const auto& [frame, trigger] : match.triggers) {
+        uint32_t pup = CDMDPI_NONE;
+        uint32_t scene = CDMDPI_NONE;
+        uint32_t monochrome = CDMDPI_MONOCHROME_NONE;
+        api->GetFrameTriggers(frame, &pup, &scene, &monochrome);
+        if (pup != CDMDPI_NONE && pup != trigger && !change.value("replace", false)) {
+            kept.push_back(frame);
+            continue;
+        }
+        if (pup != trigger && !api->SetFramePupTrigger(session.endpoint(), frame, trigger)) {
+            throw ToolError("The editor refused PUP trigger " + std::to_string(trigger) +
+                            " for frame " + std::to_string(frame) +
+                            " (a frame of a scene takes none); nothing was changed.");
+        }
+        set += pup != trigger ? 1 : 0;
+        triggers.insert(trigger);
+    }
+    std::string text = std::to_string(set) + " frames got a PUP trigger, " +
+                       std::to_string(triggers.size()) + " triggers of the pack are in place";
+    if (!kept.empty()) {
+        text += "; frames with another PUP trigger were left as they are: " +
+                std::to_string(kept.size()) + ", the first " + std::to_string(kept.front());
+    }
+    return text;
+}
+
 // Makes the changes in the open batch (on the main thread); a description per change, or a
 // ToolError naming the change the editor refused.
 std::vector<std::string> makeChanges(const EditSession& session, const Snapshot& snapshot,
@@ -1985,6 +2150,10 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
                                          : CDMDPI_NONE;
             made = api->SetFramePupTrigger(session.endpoint(), frame, trigger) != 0;
             what = "frame " + std::to_string(frame) + ": PUP trigger " + idText(trigger);
+        } else if (op == "apply_pup_triggers") {
+            requireApi(api, 15, "PUP triggers");
+            what = applyPupTriggers(session, snapshot, change, frameCount);
+            made = true;
         } else if (op == "set_monochrome") {
             requireApi(api, 15, "Monochrome triggers");
             const uint32_t frame = frameArgument(frameCount, change);
@@ -2988,6 +3157,140 @@ json dumpProposalTool(const Editor& editor, const json& arguments)
     return json{{"content", json::array({textContent(text.str())})}};
 }
 
+json pupTriggerProposalTool(const Editor& editor, const json& arguments)
+{
+    const Snapshot snapshot = requireSnapshot(editor, false);
+    requireVersion(editor, 15, "PUP triggers");
+    const PupPack pack = pupPackFrom(snapshot, arguments);
+    const bool anyShade = arguments.value("other_shades", false);
+    const PupMatch match = matchPupBitmaps(pack.bitmaps, snapshot, anyShade);
+    // The PUP triggers the frames have.
+    std::vector<uint32_t> present(snapshot.frames.size(), CDMDPI_NONE);
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        for (uint32_t frame = 0; frame < present.size(); ++frame) {
+            uint32_t scene = CDMDPI_NONE;
+            uint32_t monochrome = CDMDPI_MONOCHROME_NONE;
+            api->GetFrameTriggers(frame, &present[frame], &scene, &monochrome);
+        }
+    });
+    const auto nameOf = [&pack](uint32_t trigger) {
+        const auto found = pack.played.find(trigger);
+        std::string text;
+        std::set<std::string> seen;
+        for (const std::string& name :
+             found == pack.played.end() ? std::vector<std::string>{"(plays nothing)"}
+                                        : found->second) {
+            if (seen.insert(name).second) {
+                text += (text.empty() ? "" : " / ") + name;
+            }
+        }
+        return text;
+    };
+    std::size_t placed = 0;
+    for (const PupBitmapMatch& found : match.bitmaps) {
+        placed += !found.frames.empty() || (anyShade && !found.otherShades.empty()) ? 1 : 0;
+    }
+    std::ostringstream text;
+    text << pack.played.size() << " DMD triggers of the pack play something. Of their "
+         << pack.bitmaps.size() << " bitmaps " << placed << " are found in the project, in "
+         << match.triggers.size() << " frames.\n";
+    if (placed < pack.bitmaps.size() || !pack.withoutBitmap.empty()) {
+        text << "Once one frame of the colorization has a PUP trigger, the PUP plugin leaves all "
+                "DMD triggers to Serum: those not placed then never fire.\n";
+    }
+    text << "\nTrigger (D number); what it plays; the frames that show its bitmap, the first:\n";
+    json pictures = json::array();
+    std::size_t shown = 0;
+    for (std::size_t index = 0; index < pack.bitmaps.size(); ++index) {
+        const PupBitmap& bitmap = pack.bitmaps[index];
+        const PupBitmapMatch& found = match.bitmaps[index];
+        text << bitmap.trigger << "; " << nameOf(bitmap.trigger) << "; "
+             << framesText(found.frames) << '\n';
+        if (!found.loose.empty()) {
+            text << "  the mask ignores up to " << found.looseShare
+                 << "% of the picture's lit pixels, so it can fire for another picture too: "
+                 << framesText(found.loose) << '\n';
+        }
+        if (!found.hidden.empty()) {
+            text << "  the runtime may show it as these, whose mask or shape mode ignores the "
+                    "difference: "
+                 << framesText(found.hidden) << '\n';
+        }
+        if (!found.frames.empty()) {
+            continue;
+        }
+        text << "  in other shades: " << framesText(found.otherShades)
+             << (anyShade && !found.otherShades.empty() ? " (taken)" : "") << '\n';
+        if (!found.shownAs.empty()) {
+            std::set<uint32_t> fired;
+            for (uint32_t frame : found.shownAs) {
+                const auto trigger = match.triggers.find(frame);
+                if (trigger != match.triggers.end() && trigger->second != bitmap.trigger) {
+                    fired.insert(trigger->second);
+                }
+            }
+            text << "  the runtime shows the captured ROM frame as: " << framesText(found.shownAs);
+            for (uint32_t trigger : fired) {
+                text << "; this would fire D" << trigger << " (" << nameOf(trigger)
+                     << ") in its place";
+            }
+            text << '\n';
+        }
+        if (shown < 12) {
+            ++shown;
+            pictures.push_back(textContent("Bitmap " + std::to_string(bitmap.trigger) +
+                                           " (compared from " + std::to_string(bitmap.x) + "," +
+                                           std::to_string(bitmap.y) + ", " +
+                                           std::to_string(bitmap.width) + "x" +
+                                           std::to_string(bitmap.height) + "):"));
+            pictures.push_back(imageContent(
+                scaled(originalPicture(bitmap.shades, snapshot.project.colorCount), 3)));
+        }
+    }
+    text << "\nFrames several bitmaps are found in (a frame has one trigger; the lowest is "
+            "taken, as the PUP plugin does):\n";
+    for (const auto& [frame, triggers] : match.conflicts) {
+        text << frame << ':';
+        for (uint32_t trigger : triggers) {
+            text << " D" << trigger << " (" << nameOf(trigger) << ')';
+        }
+        text << '\n';
+    }
+    text << (match.conflicts.empty() ? "-\n" : "")
+         << "\nFrames with a trigger that the runtime may show as another frame without it (the "
+            "comparison of the other matches too):\n";
+    for (const auto& [frame, others] : match.caught) {
+        text << frame << " (D" << match.triggers.at(frame) << ") as " << framesText(others)
+             << '\n';
+    }
+    text << (match.caught.empty() ? "-\n" : "");
+    std::vector<uint32_t> same;
+    std::vector<uint32_t> other;
+    for (uint32_t frame = 0; frame < present.size(); ++frame) {
+        if (present[frame] == CDMDPI_NONE) {
+            continue;
+        }
+        const auto found = match.triggers.find(frame);
+        (found != match.triggers.end() && found->second == present[frame] ? same : other)
+            .push_back(frame);
+    }
+    text << "\nFrames that have the trigger already: " << framesText(same)
+         << "\nFrames with another PUP trigger (kept unless replaced): " << framesText(other)
+         << "\nTriggers without a bitmap: " << framesText(pack.withoutBitmap, 100)
+         << "\nBitmaps whose trigger plays nothing, left out: " << framesText(pack.unused, 100)
+         << "\nThe pack " << (pack.exactShades ? "compares the shades" : "has no "
+            "ExactColorMatch.txt: PinUP then compares only what is lit, the PUP plugin the shades")
+         << ".\n";
+    for (const std::string& file : pack.unread) {
+        text << "Not used, " << file << '\n';
+    }
+    json content = json::array({textContent(text.str())});
+    for (json& picture : pictures) {
+        content.push_back(std::move(picture));
+    }
+    return json{{"content", content}};
+}
+
 json spriteCandidatesTool(const Editor& editor, const json& arguments)
 {
     const Snapshot snapshot = requireSnapshot(editor, false);
@@ -3165,7 +3468,10 @@ json changesSchema()
          "add: true keeps the frame's slots. op set_palette_colors: palette, colors. op "
          "set_color_set: set (0-63), colors, name, active. op set_color_rotations: frame, "
          "plane, rotations [{colors (up to 62), delay_ms}] (up to 4, the others cleared). op "
-         "set_pup_trigger: frame, trigger (0-49999 or null). op set_monochrome: frame, mode "
+         "set_pup_trigger: frame, trigger (0-49999 or null). op apply_pup_triggers: path (a PUP "
+         "pack's folder), triggers (D numbers, default all), inactive, other_shades, replace "
+         "(default false: a frame's other PUP trigger stays): gives the frames the triggers "
+         "pup_trigger_proposal lists. op set_monochrome: frame, mode "
          "(none, gray, palette). op set_dof_events: frame, events [{type (a capital letter: S "
          "solenoid, L lamp ...), number, value, off_value}]. op set_frame_lights: frames or "
          "section, channels (4: {kind unchanged, effect (with effect: its id), color (with "
@@ -3190,7 +3496,8 @@ json changesSchema()
                         "set_frame_duration", "merge_masks", "capture_sprite",
                         "delete_sprite", "set_sprite", "set_frame_sprites",
                         "set_palette_colors", "set_color_set", "set_color_rotations",
-                        "set_pup_trigger", "set_monochrome", "set_dof_events",
+                        "set_pup_trigger", "apply_pup_triggers", "set_monochrome",
+                        "set_dof_events",
                         "set_frame_lights", "set_light_effect", "set_brightness",
                         "paste_frames"}}}},
             {"area", area},
@@ -3216,6 +3523,10 @@ json changesSchema()
             {"drop", {{"type", "integer"}}},
             {"scene", {{"type", {"integer", "null"}}}},
             {"path", {{"type", "string"}}},
+            {"triggers", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+            {"inactive", {{"type", "boolean"}}},
+            {"other_shades", {{"type", "boolean"}}},
+            {"replace", {{"type", "boolean"}}},
             {"masks", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
             {"scenes", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
             {"groups", {{"type", "integer"}}},
@@ -3586,6 +3897,31 @@ json toolList()
           schema({{"path",
                    {{"type", "string"}, {"description", "The .json file's absolute path"}}}},
                  json::array({"path"}))}},
+        {{"name", "pup_trigger_proposal"},
+         {"description",
+          "Carries the DMD triggers of a PUP pack over to Serum: finds the frames of the open "
+          "project that show the pack's bitmaps (PupCapture/<n>.bmp, the trigger D<n> of "
+          "triggers.pup), compared as the PUP plugin compares ROM frames. Lists per trigger the "
+          "frames, and what needs the author: bitmaps no frame shows (with their pictures), "
+          "frames of several triggers, frames the runtime may show as others. Changes nothing; "
+          "show the author the result and make it with the change apply_pup_triggers."},
+         {"inputSchema",
+          schema({{"path",
+                   {{"type", "string"},
+                    {"description", "The pack's folder (absolute), which has triggers.pup and "
+                                    "PupCapture"}}},
+                  {"triggers",
+                   {{"type", "array"},
+                    {"items", {{"type", "integer"}}},
+                    {"description", "Only these D numbers, default all"}}},
+                  {"inactive",
+                   {{"type", "boolean"},
+                    {"description", "Also bitmaps whose trigger plays nothing, default false"}}},
+                  {"other_shades",
+                   {{"type", "boolean"},
+                    {"description", "A bitmap no frame shows takes the frames that show it in "
+                                    "other shades, default false"}}}},
+                 json::array({"path"}))}},
         {{"name", "sprite_candidates"},
          {"description",
           "Identify possible sprites: patterns of lit original pixels standing alone that "
@@ -3757,6 +4093,9 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
         if (name == "dump_proposal") {
             return dumpProposalTool(editor, arguments);
         }
+        if (name == "pup_trigger_proposal") {
+            return pupTriggerProposalTool(editor, arguments);
+        }
         if (name == "sprite_candidates") {
             return spriteCandidatesTool(editor, arguments);
         }
@@ -3830,6 +4169,20 @@ std::string serverInstructions()
            "with proposed masks and dynamic zones (dump_proposal, the change "
            "apply_dump_proposal). Use it before varying_regions: it knows every recorded frame "
            "and why it changes.\n\n"
+           "PUP packs: a pack plays its videos on bitmaps of the DMD (triggers D<n>). With the "
+           "triggers in the colorization Serum fires them, and the PUP plugin stops comparing "
+           "bitmaps altogether, so every trigger that matters needs a frame. Run "
+           "pup_trigger_proposal with the pack's folder and go through what it could not place: "
+           "for a bitmap in other shades look at those frames and take them if they are the same "
+           "moment (other_shades, or set_pup_trigger one by one); for one no frame shows, tell "
+           "the author which picture the colorization lacks; when the runtime shows it as a "
+           "frame of another trigger, the wrong video plays until the picture gets a frame of its "
+           "own or that frame's mask compares what differs. For a frame of several triggers ask "
+           "which video matters. A frame the runtime may show as another needs the trigger on "
+           "the other too, or a better mask. Serum fires a trigger anew when another frame came "
+           "in between, the PUP plugin only after another trigger: say so for triggers on many "
+           "frames. Apply with apply_pup_triggers when the author agrees; the bitmaps can stay "
+           "in the pack, for players without the colorization.\n\n"
            "Sprites: use as few as possible, as they cost libserum more than dynamic zones. A "
            "mask and dynamic zones come first. A sprite is needed where a figure with colors of "
            "its own moves over a background that changes by chance, so that no frame can hold "
