@@ -173,6 +173,26 @@ public:
     {
         return m_api->version >= 9 && m_api->SetFrameScene(m_endpoint, frame, scene) != 0;
     }
+    // Version 18: a background of the pictures (RGB565, the planes' sizes; an empty one for a
+    // plane without), its index or nullopt when refused.
+    std::optional<uint32_t> addBackground(const std::vector<uint16_t>& sd,
+                                          const std::vector<uint16_t>& hd) const
+    {
+        if (m_api->version < 18) {
+            return std::nullopt;
+        }
+        const uint32_t background = m_api->AddBackground(
+            m_endpoint, sd.empty() ? nullptr : sd.data(), static_cast<uint32_t>(sd.size()),
+            hd.empty() ? nullptr : hd.data(), static_cast<uint32_t>(hd.size()));
+        return background == CDMDPI_NONE ? std::nullopt : std::optional<uint32_t>(background);
+    }
+    // Version 18: where the frame's background shows through on the plane (1), else 0.
+    bool setBackgroundMask(uint32_t frame, bool hd, const std::vector<uint8_t>& shown) const
+    {
+        return m_api->version >= 18 &&
+               m_api->SetBackgroundMask(m_endpoint, frame, hd ? 1 : 0, shown.data(),
+                                        static_cast<uint32_t>(shown.size())) != 0;
+    }
     // Version 13: the frame's duration; CDMDPI_NONE gives a frame of a scene the scene's.
     bool setFrameDuration(uint32_t frame, uint32_t durationMs) const
     {

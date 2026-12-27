@@ -1824,6 +1824,143 @@ std::string applyPupTriggers(const EditSession& session, const Snapshot& snapsho
     return text;
 }
 
+// A project of 256x64 originals has the HD plane only.
+bool hasHdPlaneOnly(const ColorizingDMDProjectInfo& project)
+{
+    return project.hdWidth > 0 && project.originalWidth == project.hdWidth;
+}
+
+// The frames a change of backgrounds is for: frame, frames or section.
+std::vector<uint32_t> backgroundFramesFrom(const ColorizingDMDEditorAPI* api, uint32_t frameCount,
+                                           const json& change)
+{
+    if (!change.contains("frame")) {
+        return framesFrom(api, frameCount, change);
+    }
+    if (change.contains("frames") || change.contains("section")) {
+        throw ToolError("Name the frames by one of frame, frames and section.");
+    }
+    return {frameArgument(frameCount, change)};
+}
+
+std::string frameNames(const std::vector<uint32_t>& frames)
+{
+    return frames.size() == 1 ? "frame " + std::to_string(frames.front())
+                              : std::to_string(frames.size()) + " frames";
+}
+
+// The change add_background: the colorized picture of like_frame as the new background, or
+// black; its index.
+uint32_t addBackground(const EditSession& session, const Snapshot& snapshot, const json& change,
+                       uint32_t frameCount)
+{
+    const ColorizingDMDEditorAPI* api = session.api();
+    const ColorizingDMDProjectInfo& project = snapshot.project;
+    const bool hdOnly = hasHdPlaneOnly(project);
+    const bool hd = hdOnly || change.value("hd", false);
+    if (hd && project.hdWidth == 0) {
+        throw ToolError("This project has no HD plane; add the background without hd.");
+    }
+    const bool copies = change.contains("like_frame") && !change["like_frame"].is_null();
+    const uint32_t like = copies ? frameArgument(frameCount, change, "like_frame") : CDMDPI_NONE;
+    const auto picture = [&](bool hdPlane) {
+        std::vector<uint16_t> pixels(
+            hdPlane ? static_cast<std::size_t>(project.hdWidth) * project.hdHeight
+                    : static_cast<std::size_t>(project.sdWidth) * project.sdHeight);
+        const auto count = static_cast<uint32_t>(pixels.size());
+        if (copies && api->GetColorizedFrame(like, hdPlane ? 1 : 0, pixels.data(), count, nullptr,
+                                             nullptr) != count) {
+            throw ToolError("Frame " + std::to_string(like) + " has no " +
+                            (hdPlane ? "HD" : "SD") +
+                            " picture for the background (create_hd makes an HD one).");
+        }
+        return pixels;
+    };
+    const std::optional<uint32_t> background =
+        session.addBackground(hdOnly ? std::vector<uint16_t>() : picture(false),
+                              hd ? picture(true) : std::vector<uint16_t>());
+    if (!background) {
+        throw ToolError("The editor refused the new background (a project holds at most 255); "
+                        "nothing was changed.");
+    }
+    return *background;
+}
+
+// The mask of the change set_background_mask on the plane, 1 where the background shows:
+// "rows" of the plane's size with '#' there, or "areas" in original pixels.
+std::vector<uint8_t> backgroundMaskFrom(const Snapshot& snapshot, const json& change, bool hd)
+{
+    const uint32_t width = hd ? snapshot.project.hdWidth : snapshot.project.sdWidth;
+    const uint32_t height = hd ? snapshot.project.hdHeight : snapshot.project.sdHeight;
+    if (change.contains("rows") == change.contains("areas")) {
+        throw ToolError("set_background_mask needs either rows or areas.");
+    }
+    std::vector<uint8_t> shown;
+    shown.reserve(static_cast<std::size_t>(width) * height);
+    if (change.contains("rows")) {
+        const json& rows = change["rows"];
+        if (rows.size() != height) {
+            throw ToolError(std::string("The ") + (hd ? "HD" : "SD") +
+                            " background mask needs " + std::to_string(height) + " rows, not " +
+                            std::to_string(rows.size()) + ".");
+        }
+        for (const json& row : rows) {
+            const std::string line = row.get<std::string>();
+            if (line.size() != width) {
+                throw ToolError(std::string("A row of the ") + (hd ? "HD" : "SD") +
+                                " background mask needs " + std::to_string(width) +
+                                " characters, not " + std::to_string(line.size()) + ".");
+            }
+            for (char c : line) {
+                shown.push_back(c == '#' ? 1 : 0);
+            }
+        }
+        return shown;
+    }
+    const std::vector<uint8_t> inside = areasPlane(snapshot, change["areas"]);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const std::size_t ox = x * snapshot.project.originalWidth / width;
+            const std::size_t oy = y * snapshot.project.originalHeight / height;
+            shown.push_back(inside[oy * snapshot.project.originalWidth + ox]);
+        }
+    }
+    return shown;
+}
+
+// The change set_background_mask; what was done.
+std::string setBackgroundMasks(const EditSession& session, const Snapshot& snapshot,
+                               const json& change, uint32_t frameCount)
+{
+    const ColorizingDMDEditorAPI* api = session.api();
+    const std::vector<uint32_t> frames = backgroundFramesFrom(api, frameCount, change);
+    const std::string plane =
+        change.value("plane", std::string(hasHdPlaneOnly(snapshot.project) ? "hd" : "sd"));
+    if (plane != "sd" && plane != "hd") {
+        throw ToolError("plane is sd or hd, not '" + plane + "'.");
+    }
+    const bool hd = plane == "hd";
+    if (hd ? snapshot.project.hdWidth == 0 : hasHdPlaneOnly(snapshot.project)) {
+        throw ToolError(std::string("This project has no ") + (hd ? "HD" : "SD") + " plane.");
+    }
+    const std::vector<uint8_t> shown = backgroundMaskFrom(snapshot, change, hd);
+    for (uint32_t frame : frames) {
+        ColorizingDMDFrameInfo info{};
+        if (hd && api->GetFrameInfo(frame, &info) && !info.hasHd) {
+            throw ToolError("Frame " + std::to_string(frame) +
+                            " has no HD, so no HD mask; create_hd makes both. Nothing was "
+                            "changed.");
+        }
+        if (!session.setBackgroundMask(frame, hd, shown)) {
+            throw ToolError("The editor refused the background mask of frame " +
+                            std::to_string(frame) + "; nothing was changed.");
+        }
+    }
+    return frameNames(frames) + ": " + (hd ? "HD" : "SD") + " background mask, " +
+           std::to_string(std::count(shown.begin(), shown.end(), uint8_t{1})) +
+           " pixels let the background show";
+}
+
 // Makes the changes in the open batch (on the main thread); a description per change, or a
 // ToolError naming the change the editor refused.
 std::vector<std::string> makeChanges(const EditSession& session, const Snapshot& snapshot,
@@ -1833,6 +1970,7 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
     std::vector<std::string> done;
     uint32_t maskCount = snapshot.project.comparisonMaskCount;
     uint32_t frameCount = snapshot.project.frameCount;
+    uint32_t backgroundCount = snapshot.project.backgroundCount;
     for (const json& change : changes) {
         const std::string op = change.value("op", std::string());
         bool made = false;
@@ -2305,6 +2443,38 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
                                     static_cast<uint32_t>(targets.size()), parts) != 0;
             what = std::to_string(sources.size()) + " frames pasted onto " +
                    std::to_string(targets.size());
+        } else if (op == "add_background") {
+            requireApi(api, 18, "Adding a background");
+            const uint32_t background = addBackground(session, snapshot, change, frameCount);
+            made = true;
+            ++backgroundCount;
+            what = "new background " + std::to_string(background);
+        } else if (op == "set_frame_background") {
+            const std::vector<uint32_t> frames = backgroundFramesFrom(api, frameCount, change);
+            uint32_t background = CDMDPI_NONE;
+            if (!change.at("background").is_null()) {
+                const long long index = change["background"].get<long long>();
+                if (index < 0 || index >= static_cast<long long>(backgroundCount)) {
+                    throw ToolError("Background " + std::to_string(index) + " does not exist.");
+                }
+                background = static_cast<uint32_t>(index);
+            }
+            for (uint32_t frame : frames) {
+                if (!session.setFrameBackground(frame, background)) {
+                    throw ToolError("The editor refused the background of frame " +
+                                    std::to_string(frame) +
+                                    " (a frame without background data needs "
+                                    "set_background_mask first); nothing was changed.");
+                }
+            }
+            made = true;
+            what = frameNames(frames) + ": " +
+                   (background == CDMDPI_NONE ? std::string("no background")
+                                              : "background " + std::to_string(background));
+        } else if (op == "set_background_mask") {
+            requireApi(api, 18, "Setting background masks");
+            what = setBackgroundMasks(session, snapshot, change, frameCount);
+            made = true;
         } else if (op == "merge_masks") {
             // The mask keep ignores what both ignore, and the frames of drop use it (each
             // keeping its shape mode); drop stays, unused.
@@ -3563,7 +3733,17 @@ json changesSchema()
          "paste_frames: sources, frames or section (the targets: one source onto all, else in "
          "order), parts (settings copied too: dynamic_zones, dynamic_colors, dynamic_shadows, "
          "background, background_mask, sprites, color_rotations, identification, trigger, "
-         "lights, duration, dof_events)."},
+         "lights, duration, dof_events). op set_frame_background: frame, frames or section, "
+         "background (its index, or null for none). Editor API 18: op add_background: "
+         "like_frame (its colorized picture as the start; without: black), hd: true for an HD "
+         "picture too; its index is the project's background count, which later changes of the "
+         "call can use; its final picture comes with propose_pictures (kind background) once it "
+         "is applied. op set_background_mask: frame, frames or section, plane (sd, hd), and "
+         "rows of the plane's size ('#' the background shows, anything else not) or areas "
+         "(original pixels) where it shows. The runtime shows the background only where the "
+         "mask lets it AND the original is black: block black pixels that belong to the "
+         "picture in front (a black outline in a logo) with a mask per frame. SD and HD have "
+         "masks of their own, and create_hd after it doubles the SD mask."},
         {"items",
          {{"type", "object"},
           {"properties",
@@ -3580,7 +3760,11 @@ json changesSchema()
                         "set_pup_trigger", "apply_pup_triggers", "set_monochrome",
                         "set_dof_events",
                         "set_frame_lights", "set_light_effect", "set_brightness",
-                        "paste_frames"}}}},
+                        "paste_frames", "add_background", "set_frame_background",
+                        "set_background_mask"}}}},
+            {"background", {{"type", {"integer", "null"}}}},
+            {"like_frame", {{"type", "integer"}}},
+            {"hd", {{"type", "boolean"}}},
             {"area", area},
             {"detection_areas", {{"type", "array"}, {"items", area}}},
             {"slots", {{"type", "array"}, {"items", {{"type", "object"}}}}},
@@ -4264,9 +4448,11 @@ std::string serverInstructions()
            "to them and fills the pixels whose original differs from what the reference does "
            "with that shade nearby; preview it, then open the review window (review: true), "
            "where the author applies what they want. propose_pictures proposes small drawn "
-           "fixes the same way. Sprites and backgrounds: list_sprites_and_backgrounds, "
-           "get_sprite_image, get_background_image and the background view of "
-           "get_frame_image.\n\n"
+           "fixes the same way. A picture painted into the frames of a scene behind moving "
+           "content can become a real background (add_background, set_frame_background, "
+           "set_background_mask with a mask per frame). Sprites and backgrounds: "
+           "list_sprites_and_backgrounds, get_sprite_image, get_background_image and the "
+           "background view of get_frame_image.\n\n"
            "New projects: when the dump was recorded from the ROM with wpc-re there is a file "
            "with proposed masks and dynamic zones (dump_proposal, the change "
            "apply_dump_proposal). Use it before varying_regions: it knows every recorded frame "

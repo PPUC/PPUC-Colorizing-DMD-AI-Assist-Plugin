@@ -60,6 +60,9 @@ This is your decision for your colorization, not a condition of the plugin's own
   sets; color rotations; PUP and monochrome triggers and DOF events; speaker lights and light
   effects; brightness and frames pasted onto frames (`get_frame_details`, `get_project_colors`
   and the changes of `apply_identification_changes`).
+- Backgrounds: new ones, the frames that have them, and a background mask per frame, SD and HD
+  (`add_background`, `set_frame_background`, `set_background_mask`; new backgrounds and masks
+  need editor API version 18).
 
 ## Build
 
