@@ -41,8 +41,8 @@ This is your decision for your colorization, not a condition of the plugin's own
   filters, deleting frames, naming and deleting sections (needs editor API version 8).
 - Colorizing: a reference frame's colors carried to frames that show the same picture, the
   differing pixels filled as the reference colors that shade nearby (`colorize_from_reference`),
-  and pictures the assistant draws (`propose_pictures`), both proposed in the editor's review
-  window; sprites and backgrounds as pictures (needs editor API version 3).
+  and pictures the assistant draws (`propose_pictures`: palette characters or exact RGB565
+  colors, a large picture also in parts), both proposed in the editor's review window; sprites and backgrounds as pictures (needs editor API version 3).
 - Analyses: what varies in the frames of a scene (`varying_regions`), patterns that recur at
   other places as sprite candidates (`sprite_candidates`), comparison masks that can be merged
   without frames catching each other (`mask_merges`, the change `merge_masks`).

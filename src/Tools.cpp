@@ -2,15 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <system_error>
+#include <tuple>
 
 #include "Analysis.h"
 #include "Identify.h"
@@ -2967,78 +2972,154 @@ json colorizeFromReference(const Editor& editor, const json& arguments)
     return json{{"content", content}};
 }
 
+// The pixels of a patch's row: per pixel its color, or nothing where the row keeps the picture's.
+using PatchRow = std::vector<std::optional<uint16_t>>;
+
+// A row of palette characters, '.' keeps a pixel.
+PatchRow paletteRow(const std::string& line, const std::map<char, uint16_t>& palette)
+{
+    PatchRow row;
+    row.reserve(line.size());
+    for (char key : line) {
+        if (key == '.') {
+            row.emplace_back();
+            continue;
+        }
+        const auto color = palette.find(key);
+        if (color == palette.end()) {
+            throw ToolError(std::string("The character '") + key + "' is not in the palette.");
+        }
+        row.emplace_back(color->second);
+    }
+    return row;
+}
+
+// A row of RGB565 colors, four hex digits per pixel, "...." keeps a pixel.
+PatchRow rgb565Row(const std::string& line)
+{
+    if (line.size() % 4 != 0) {
+        throw ToolError("A row of rgb565 has four characters per pixel, not " +
+                        std::to_string(line.size()) + " in all.");
+    }
+    PatchRow row;
+    row.reserve(line.size() / 4);
+    for (std::size_t at = 0; at < line.size(); at += 4) {
+        const std::string_view digits = std::string_view(line).substr(at, 4);
+        if (digits == "....") {
+            row.emplace_back();
+            continue;
+        }
+        uint16_t color = 0;
+        const auto [end, error] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), color, 16);
+        if (error != std::errc() || end != digits.data() + digits.size()) {
+            throw ToolError("Pixels of rgb565 are four hex digits, or \"....\" to keep one, not '" +
+                            std::string(digits) + "'.");
+        }
+        row.emplace_back(color);
+    }
+    return row;
+}
+
 // Pictures the assistant drew: patches of rows over a frame's, background's or sprite's
-// picture, a palette character per pixel; proposed in the review window.
+// picture, a palette character or an RGB565 color per pixel; proposed in the review window.
+// Items for the same picture on the same plane are parts of it and become one proposal, so that
+// the author sees and applies the whole picture; where parts overlap, the later one counts.
 json proposePictures(const Editor& editor, const json& arguments)
 {
     const ColorizingDMDProjectInfo project = requireProject(editor);
     std::vector<ProposedPicture> pictures;
+    // The pictures' widths and heights, and where the picture of a kind, index and plane is.
+    std::vector<std::pair<uint32_t, uint32_t>> sizes;
+    std::map<std::tuple<uint32_t, uint32_t, bool>, std::size_t> positions;
     for (const json& item : arguments.at("pictures")) {
         const std::string kind = item.value("kind", std::string("frame"));
         const long long index = item.at("index").get<long long>();
         const bool hd = item.value("plane", std::string("sd")) == "hd";
-        ProposedPicture picture;
-        Plane<uint16_t> now;
+        uint32_t pictureKind = CDMDPI_PICTURE_FRAME;
         if (kind == "frame") {
-            picture.kind = CDMDPI_PICTURE_FRAME;
             requireFrame(project, json{{"frame", index}});
-            now = editor.colorized(static_cast<uint32_t>(index), hd);
         } else if (kind == "background") {
-            picture.kind = CDMDPI_PICTURE_BACKGROUND;
+            pictureKind = CDMDPI_PICTURE_BACKGROUND;
             if (index < 0 || index >= static_cast<long long>(project.backgroundCount)) {
                 throw ToolError("Background " + std::to_string(index) + " does not exist.");
             }
-            now = editor.backgroundPicture(static_cast<uint32_t>(index), hd);
         } else if (kind == "sprite") {
-            picture.kind = CDMDPI_PICTURE_SPRITE;
+            pictureKind = CDMDPI_PICTURE_SPRITE;
             if (index < 0 || index >= static_cast<long long>(project.spriteCount)) {
                 throw ToolError("Sprite " + std::to_string(index) + " does not exist.");
             }
-            now = editor.sprite(static_cast<uint32_t>(index), hd).picture;
         } else {
             throw ToolError("kind is frame, background or sprite, not '" + kind + "'.");
         }
-        if (now.empty()) {
-            throw ToolError("The " + kind + " " + std::to_string(index) + " has no " +
-                            (hd ? "HD" : "SD") + " picture to draw on.");
+        const auto record = static_cast<uint32_t>(index);
+        const auto [position, isNew] =
+            positions.try_emplace(std::tuple(pictureKind, record, hd), pictures.size());
+        if (isNew) {
+            Plane<uint16_t> now = pictureKind == CDMDPI_PICTURE_FRAME ? editor.colorized(record, hd)
+                                  : pictureKind == CDMDPI_PICTURE_BACKGROUND
+                                      ? editor.backgroundPicture(record, hd)
+                                      : editor.sprite(record, hd).picture;
+            if (now.empty()) {
+                throw ToolError("The " + kind + " " + std::to_string(index) + " has no " +
+                                (hd ? "HD" : "SD") + " picture to draw on.");
+            }
+            ProposedPicture picture;
+            picture.kind = pictureKind;
+            picture.index = record;
+            picture.hd = hd;
+            picture.write.assign(now.pixels.size(), 0);
+            picture.pixels = std::move(now.pixels);
+            pictures.push_back(std::move(picture));
+            sizes.emplace_back(now.width, now.height);
+        }
+        ProposedPicture& picture = pictures[position->second];
+        const auto [width, height] = sizes[position->second];
+        if (picture.label.empty()) {
+            picture.label = item.value("label", std::string());
         }
         std::map<char, uint16_t> palette;
-        for (const auto& [key, color] : item.at("palette").items()) {
+        const json paletteColors = item.value("palette", json::object());
+        for (const auto& [key, color] : paletteColors.items()) {
             if (key.size() != 1 || key[0] == '.') {
                 throw ToolError("Palette keys are single characters other than '.'.");
             }
             palette[key[0]] = rgb565From(color.get<std::string>());
         }
-        picture.index = static_cast<uint32_t>(index);
-        picture.hd = hd;
-        picture.pixels = now.pixels;
-        picture.write.assign(now.pixels.size(), 0);
         for (const json& patch : item.at("patches")) {
-            const int x0 = patch.value("x", 0);
-            const int y0 = patch.value("y", 0);
-            int y = y0;
-            for (const json& row : patch.at("rows")) {
-                const std::string line = row.get<std::string>();
-                for (std::size_t column = 0; column < line.size(); ++column) {
-                    const int x = x0 + static_cast<int>(column);
-                    if (line[column] == '.' || x < 0 || y < 0 ||
-                        x >= static_cast<int>(now.width) || y >= static_cast<int>(now.height)) {
+            const bool exact = patch.contains("rgb565");
+            if (exact == patch.contains("rows")) {
+                throw ToolError("A patch has either rows (palette characters) or rgb565.");
+            }
+            const long long x0 = patch.value("x", 0LL);
+            long long y = patch.value("y", 0LL);
+            for (const json& line : patch.at(exact ? "rgb565" : "rows")) {
+                const std::string text = line.get<std::string>();
+                const PatchRow row = exact ? rgb565Row(text) : paletteRow(text, palette);
+                for (std::size_t column = 0; column < row.size(); ++column) {
+                    const long long x = x0 + static_cast<long long>(column);
+                    if (!row[column]) {
                         continue;
                     }
-                    const auto color = palette.find(line[column]);
-                    if (color == palette.end()) {
-                        throw ToolError(std::string("The character '") + line[column] +
-                                        "' is not in the palette.");
+                    if (x < 0 || y < 0 || x >= width || y >= height) {
+                        // Palette rows are cut at the picture's edge. An exact picture that does
+                        // not fit is meant for another size or place.
+                        if (exact) {
+                            throw ToolError("The rgb565 pixel at " + std::to_string(x) + ", " +
+                                            std::to_string(y) + " is outside the " + kind +
+                                            "'s picture of " + std::to_string(width) + "x" +
+                                            std::to_string(height) + ".");
+                        }
+                        continue;
                     }
-                    const std::size_t at = static_cast<std::size_t>(y) * now.width + x;
-                    picture.pixels[at] = color->second;
+                    const std::size_t at =
+                        static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
+                    picture.pixels[at] = *row[column];
                     picture.write[at] = 1;
                 }
                 ++y;
             }
         }
-        picture.label = item.value("label", std::string());
-        pictures.push_back(std::move(picture));
     }
     review(editor, arguments.value("title", std::string("Proposed pictures")),
            arguments.value("name", std::string("Proposed pictures")), pictures);
@@ -3852,10 +3933,15 @@ json toolList()
          {"description",
           "Pictures you drew, proposed in the editor's review window (the author applies those "
           "they want as one undo step): per picture kind (frame, background, sprite), index, "
-          "plane (sd, hd), a palette ({\"a\": \"#rrggbb\", ...}, single characters) and "
-          "patches [{x, y, rows}] of palette characters over the current picture, '.' keeps a "
-          "pixel. For fixes the author asked for: a stray pixel, a missing outline, a color "
-          "detail."},
+          "plane (sd, hd) and patches over the current picture. A patch is {x, y, rows} with "
+          "the characters of the picture's palette ({\"a\": \"#rrggbb\", ...}, single "
+          "characters), '.' keeps a pixel; or {x, y, rgb565} with rows of four hex digits per "
+          "pixel (RGB565, \"f800\" is red), \"....\" keeps a pixel, for pictures of many colors: "
+          "never reduce a picture's colors to fit a palette. A picture can come in several items "
+          "of the same kind, index and plane (SD and HD are different pictures): they become one "
+          "picture in the window, and the later item counts where they overlap. Send all parts "
+          "of a picture in one call. For fixes the author asked for: a stray pixel, a missing "
+          "outline, a color detail, or a whole picture."},
          {"inputSchema",
           schema({{"pictures",
                    {{"type", "array"},
@@ -3866,9 +3952,24 @@ json toolList()
                         {"index", {{"type", "integer"}}},
                         {"plane", {{"type", "string"}, {"enum", {"sd", "hd"}}}},
                         {"palette", {{"type", "object"}}},
-                        {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}},
+                        {"patches",
+                         {{"type", "array"},
+                          {"items",
+                           {{"type", "object"},
+                            {"properties",
+                             {{"x", {{"type", "integer"}}},
+                              {"y", {{"type", "integer"}}},
+                              {"rows",
+                               {{"type", "array"},
+                                {"items", {{"type", "string"}}},
+                                {"description", "Palette characters, one per pixel"}}},
+                              {"rgb565",
+                               {{"type", "array"},
+                                {"items", {{"type", "string"}}},
+                                {"description",
+                                 "Instead of rows: four hex digits per pixel"}}}}}}}}},
                         {"label", {{"type", "string"}}}}},
-                      {"required", {"index", "palette", "patches"}}}}}},
+                      {"required", {"index", "patches"}}}}}},
                   {"title", {{"type", "string"}}},
                   {"name", {{"type", "string"}, {"description", "The undo step's name"}}}},
                  json::array({"pictures"}))}},

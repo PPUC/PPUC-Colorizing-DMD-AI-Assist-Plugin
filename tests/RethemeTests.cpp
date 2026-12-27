@@ -225,6 +225,7 @@ void runAnalysisTests();
 void runProposalTests();
 void runPupPackTests();
 void runTermsTests();
+void runPicturesTests();
 
 int main()
 {
@@ -239,5 +240,6 @@ int main()
     runProposalTests();
     runPupPackTests();
     runTermsTests();
+    runPicturesTests();
     return 0;
 }
