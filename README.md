@@ -33,8 +33,9 @@ This is your decision for your colorization, not a condition of the plugin's own
 - Identification: comparison masks and the frames they catch, originals as text, which frames
   an original matches; libserum run over sequences of ROM frames (also frames the project
   lacks), and changes to masks, shape modes, dynamic zones and colors tried on such sequences
-  and taken back, or applied as one undoable step (needs editor API version 5); new frames for
-  ROM frames no project frame can catch, made like another frame, and frames moved, as the
+  and taken back, or applied as one undoable step (needs editor API version 5); new frames
+  from a dump for ROM frames no project frame can catch, with the settings of another frame, and
+  frames moved, as the
   search order matters (needs version 6).
 - Tidying up: which frames and sprites lack HD (`hd_survey`), Create HD with the editor's
   filters, deleting frames, naming and deleting sections (needs editor API version 8).
@@ -129,7 +130,8 @@ pack's folder (the one with `triggers.pup` and `PupCapture`).
   Serum and compares no bitmaps any more. A trigger without a frame then never fires.
 - **Bitmaps no frame shows** are listed with their pictures, with the frames that show them in
   other shades and with what the runtime shows instead. When that is a frame of another trigger,
-  the wrong video would play: the picture needs a frame of its own.
+  the wrong video would play until a dump brings the missing picture. A pack's bitmap never
+  becomes a frame.
 - **Several bitmaps in one frame:** a frame has one trigger. The lowest number is taken, as the
   PUP plugin does; another choice is made by hand.
 - **Masks:** a frame whose mask ignores part of the bitmap's picture also fires for other content

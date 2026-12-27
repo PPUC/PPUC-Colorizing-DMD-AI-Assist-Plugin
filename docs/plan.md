@@ -204,7 +204,7 @@ colorization Serum fires them, and the PUP plugin compares no bitmaps any more.
   and a frame whose mask ignores the difference would fire its neighbor's trigger. Two frames
   show the bitmaps of two triggers each.
 - Not built: triggers for frames that only a mask makes ambiguous. They need a frame of their
-  own, which the author decides on.
+  own, which only a dump can bring: neither the assistant nor a pack's bitmap makes frames.
 
 ### Masks for a whole project without wpc-re (planned)
 
