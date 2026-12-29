@@ -193,6 +193,15 @@ public:
                m_api->SetBackgroundMask(m_endpoint, frame, hd ? 1 : 0, shown.data(),
                                         static_cast<uint32_t>(shown.size())) != 0;
     }
+    // Version 19: tags given to the frames and taken from them, each list separated by commas.
+    bool changeFrameTags(const std::vector<uint32_t>& frames, const std::string& add,
+                         const std::string& remove) const
+    {
+        return m_api->version >= 19 &&
+               m_api->ChangeFrameTags(m_endpoint, frames.data(),
+                                      static_cast<uint32_t>(frames.size()), add.c_str(),
+                                      remove.c_str()) != 0;
+    }
     // Version 13: the frame's duration; CDMDPI_NONE gives a frame of a scene the scene's.
     bool setFrameDuration(uint32_t frame, uint32_t durationMs) const
     {

@@ -97,7 +97,7 @@ if(BUILD_TESTING)
         tests/AnalysisTests.cpp src/Analysis.cpp
         tests/ProposalTests.cpp src/Proposal.cpp
         tests/PupPackTests.cpp src/PupPack.cpp
-        tests/PicturesTests.cpp tests/BackgroundsTests.cpp
+        tests/PicturesTests.cpp tests/BackgroundsTests.cpp tests/TagsTests.cpp
         tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE

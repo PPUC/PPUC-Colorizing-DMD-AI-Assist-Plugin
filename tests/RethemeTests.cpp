@@ -227,6 +227,7 @@ void runPupPackTests();
 void runTermsTests();
 void runPicturesTests();
 void runBackgroundsTests();
+void runTagsTests();
 
 int main()
 {
@@ -243,5 +244,6 @@ int main()
     runTermsTests();
     runPicturesTests();
     runBackgroundsTests();
+    runTagsTests();
     return 0;
 }

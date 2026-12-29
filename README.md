@@ -63,6 +63,10 @@ This is your decision for your colorization, not a condition of the plugin's own
 - Backgrounds: new ones, the frames that have them, and a background mask per frame, SD and HD
   (`add_background`, `set_frame_background`, `set_background_mask`; new backgrounds and masks
   need editor API version 18).
+- Tags: the assistant reads the frames' tags, works on the frames of a tag or takes them as an
+  example ("colorize the frames tagged Multiball like those tagged Multiball done"), and tags
+  frames itself, for example `review required` (the change `change_tags`; needs editor API
+  version 19). The editor's frame filter lists the frames of a tag.
 
 ## Build
 

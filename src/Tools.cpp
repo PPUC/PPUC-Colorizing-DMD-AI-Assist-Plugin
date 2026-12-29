@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <regex>
 #include <set>
@@ -197,6 +198,91 @@ Picture dynamicPicture(const Plane<uint8_t>& original, const Plane<uint8_t>& zon
 
 // ---- Tools -------------------------------------------------------------------------------
 
+// The frame's tags (editor API 19), as the editor's Tags field shows them; none in an older
+// editor. On the editor's main thread.
+std::vector<std::string> frameTagsNow(const ColorizingDMDEditorAPI* api, uint32_t frame)
+{
+    std::vector<std::string> tags;
+    if (api->version < 19) {
+        return tags;
+    }
+    std::vector<char> text(api->GetFrameTags(frame, nullptr, 0));
+    if (text.empty() ||
+        api->GetFrameTags(frame, text.data(), static_cast<uint32_t>(text.size())) != text.size()) {
+        return tags;
+    }
+    std::istringstream list(text.data());
+    std::string tag;
+    while (std::getline(list, tag, ',')) {
+        tags.push_back(tag.substr(std::min(tag.find_first_not_of(' '), tag.size())));
+    }
+    return tags;
+}
+
+std::string joined(const std::vector<std::string>& texts)
+{
+    std::string text;
+    for (const std::string& part : texts) {
+        text += (text.empty() ? "" : ", ") + part;
+    }
+    return text;
+}
+
+// The frames that have the tag, of the first frameCount. On the editor's main thread.
+std::vector<uint32_t> taggedFramesNow(const ColorizingDMDEditorAPI* api, uint32_t frameCount,
+                                      const std::string& tag)
+{
+    if (api->version < 19) {
+        throw ToolError("Tags need editor API version 19; this editor has " +
+                        std::to_string(api->version) + ".");
+    }
+    std::vector<uint32_t> frames;
+    std::set<std::string> known;
+    for (uint32_t frame = 0; frame < frameCount; ++frame) {
+        const std::vector<std::string> tags = frameTagsNow(api, frame);
+        known.insert(tags.begin(), tags.end());
+        if (std::find(tags.begin(), tags.end(), tag) != tags.end()) {
+            frames.push_back(frame);
+        }
+    }
+    if (frames.empty()) {
+        throw ToolError("No frame has the tag '" + tag + "'. The project's tags: " +
+                        (known.empty() ? std::string("none")
+                                       : joined({known.begin(), known.end()})) +
+                        ".");
+    }
+    return frames;
+}
+
+std::vector<uint32_t> taggedFrames(const Editor& editor, uint32_t frameCount,
+                                   const std::string& tag)
+{
+    std::vector<uint32_t> frames;
+    std::string refused;
+    // An exception must not leave the editor's main thread.
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        try {
+            frames = taggedFramesNow(api, frameCount, tag);
+        } catch (const ToolError& error) {
+            refused = error.what();
+        }
+    });
+    if (!refused.empty()) {
+        throw ToolError(refused);
+    }
+    return frames;
+}
+
+// The frames of `frames` that are in `tagged` too; both ascending.
+std::vector<uint32_t> inBoth(const std::vector<uint32_t>& frames,
+                             const std::vector<uint32_t>& tagged)
+{
+    std::vector<uint32_t> both;
+    std::set_intersection(frames.begin(), frames.end(), tagged.begin(), tagged.end(),
+                          std::back_inserter(both));
+    return both;
+}
+
 json projectSummary(const Editor& editor)
 {
     const ColorizingDMDProjectInfo project = requireProject(editor);
@@ -222,6 +308,18 @@ json projectSummary(const Editor& editor)
         {"sections", sections},
         {"revision", project.revision},
     };
+    if (editor.apiVersion() >= 19) {
+        // How many frames have each tag.
+        std::map<std::string, uint32_t> tags;
+        editor.read([&](const ColorizingDMDEditorAPI* api) {
+            for (uint32_t frame = 0; frame < project.frameCount; ++frame) {
+                for (const std::string& tag : frameTagsNow(api, frame)) {
+                    ++tags[tag];
+                }
+            }
+        });
+        summary["tags"] = tags;
+    }
     if (const std::optional<uint32_t> current = editor.currentFrame()) {
         summary["currentFrame"] = *current;
     }
@@ -237,12 +335,29 @@ json listFrames(const Editor& editor, const json& arguments)
     if (start < 0 || start >= static_cast<long long>(project.frameCount)) {
         throw ToolError("'start' must be 0 .. " + std::to_string(project.frameCount - 1) + ".");
     }
+    // The frames from start on, of all or of those with the tag.
+    std::vector<uint32_t> listed;
+    if (arguments.contains("tag")) {
+        listed = taggedFrames(editor, project.frameCount, arguments["tag"].get<std::string>());
+        listed.erase(listed.begin(), std::lower_bound(listed.begin(), listed.end(),
+                                                      static_cast<uint32_t>(start)));
+    } else {
+        listed.resize(project.frameCount - static_cast<uint32_t>(start));
+        std::iota(listed.begin(), listed.end(), static_cast<uint32_t>(start));
+    }
+    const std::size_t shown = std::min(listed.size(), static_cast<std::size_t>(count));
     const std::vector<Section> sections = editor.sections();
+    std::vector<std::string> tags(shown);
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        for (std::size_t row = 0; row < shown; ++row) {
+            tags[row] = joined(frameTagsNow(api, listed[row]));
+        }
+    });
     std::ostringstream text;
-    text << "frame | ms | mask | shape | background | sprites | dynamic | hd | trigger | section\n";
-    const uint32_t end =
-        static_cast<uint32_t>(std::min<long long>(start + count, project.frameCount));
-    for (uint32_t index = static_cast<uint32_t>(start); index < end; ++index) {
+    text << "frame | ms | mask | shape | background | sprites | dynamic | hd | trigger | section "
+            "| tags\n";
+    for (std::size_t row = 0; row < shown; ++row) {
+        const uint32_t index = listed[row];
         const std::optional<ColorizingDMDFrameInfo> frame = editor.frame(index);
         if (!frame) {
             continue;
@@ -254,10 +369,11 @@ json listFrames(const Editor& editor, const json& arguments)
              << " | " << (frame->shapeMode ? "yes" : "no") << " | " << idText(frame->background)
              << " | " << frame->spriteCount << " | " << (frame->hasDynamicPixels ? "yes" : "no")
              << " | " << (frame->hasHd ? "yes" : "no") << " | " << idText(frame->triggerId)
-             << " | " << section << '\n';
+             << " | " << section << " | " << (tags[row].empty() ? std::string("-") : tags[row])
+             << '\n';
     }
-    if (end < project.frameCount) {
-        text << "(" << project.frameCount - end << " more frames from " << end << ")\n";
+    if (shown < listed.size()) {
+        text << "(" << listed.size() - shown << " more frames from " << listed[shown] << ")\n";
     }
     return json{{"content", json::array({textContent(text.str())})}};
 }
@@ -705,6 +821,10 @@ json contactSheet(const Editor& editor, const json& arguments)
             frames.push_back(value.get<uint32_t>());
         }
         what = "the frames asked for";
+    } else if (arguments.contains("tag") && !arguments.contains("section")) {
+        const std::string tag = arguments["tag"].get<std::string>();
+        frames = taggedFrames(editor, frameCount, tag);
+        what = "the frames tagged '" + tag + "'";
     } else if (arguments.contains("section")) {
         const std::string name = arguments["section"].get<std::string>();
         const auto section = std::find_if(snapshot.sections.begin(), snapshot.sections.end(),
@@ -719,10 +839,20 @@ json contactSheet(const Editor& editor, const json& arguments)
                 members.push_back(frame);
             }
         }
-        frames = arguments.value("all", false) ? members
-                                               : representativeFrames(snapshot, members, 48);
-        what = "section '" + name + "'" +
-               (arguments.value("all", false) ? std::string() : std::string(", frames that differ"));
+        // The frames of a tag are the author's pick: all of them.
+        const bool tagged = arguments.contains("tag");
+        const bool all = tagged || arguments.value("all", false);
+        what = "section '" + name + "'";
+        if (tagged) {
+            const std::string tag = arguments["tag"].get<std::string>();
+            members = inBoth(members, taggedFrames(editor, frameCount, tag));
+            what += ", frames tagged '" + tag + "'";
+            if (members.empty()) {
+                throw ToolError("No frame of section '" + name + "' has the tag '" + tag + "'.");
+            }
+        }
+        frames = all ? members : representativeFrames(snapshot, members, 48);
+        what += all ? "" : ", frames that differ";
     } else {
         const bool candidates = arguments.value("candidates", false);
         // Which text is kept does not depend on the dynamic zones.
@@ -1356,8 +1486,9 @@ uint32_t upscaleFilterFrom(const json& change)
                     "'.");
 }
 
-// The frames a change names: frames, or every frame of the section named, as the project has
-// them now (earlier changes of the same call included).
+// The frames a change names: frames, and every frame of the section or with the tag named (of
+// the section with the tag, if both), as the project has them now (earlier changes of the same
+// call included).
 std::vector<uint32_t> framesFrom(const ColorizingDMDEditorAPI* api, uint32_t frameCount,
                                  const json& change)
 {
@@ -1384,6 +1515,14 @@ std::vector<uint32_t> framesFrom(const ColorizingDMDEditorAPI* api, uint32_t fra
             }
         }
     }
+    if (change.contains("tag")) {
+        const std::string tag = change["tag"].get<std::string>();
+        const std::vector<uint32_t> tagged = taggedFramesNow(api, frameCount, tag);
+        frames = change.contains("section") ? inBoth(frames, tagged) : tagged;
+        if (frames.empty()) {
+            throw ToolError("No frame of the section has the tag '" + tag + "'.");
+        }
+    }
     for (const json& frame : change.value("frames", json::array())) {
         const long long index = frame.get<long long>();
         if (index < 0 || index >= static_cast<long long>(frameCount)) {
@@ -1392,7 +1531,7 @@ std::vector<uint32_t> framesFrom(const ColorizingDMDEditorAPI* api, uint32_t fra
         frames.push_back(static_cast<uint32_t>(index));
     }
     if (frames.empty()) {
-        throw ToolError("The change names no frame (frames, or section).");
+        throw ToolError("The change names no frame (frames, section or tag).");
     }
     return frames;
 }
@@ -1830,17 +1969,32 @@ bool hasHdPlaneOnly(const ColorizingDMDProjectInfo& project)
     return project.hdWidth > 0 && project.originalWidth == project.hdWidth;
 }
 
-// The frames a change of backgrounds is for: frame, frames or section.
-std::vector<uint32_t> backgroundFramesFrom(const ColorizingDMDEditorAPI* api, uint32_t frameCount,
+// The frames a change of backgrounds or tags is for: frame, or as framesFrom().
+std::vector<uint32_t> singleOrFramesFrom(const ColorizingDMDEditorAPI* api, uint32_t frameCount,
                                            const json& change)
 {
     if (!change.contains("frame")) {
         return framesFrom(api, frameCount, change);
     }
-    if (change.contains("frames") || change.contains("section")) {
-        throw ToolError("Name the frames by one of frame, frames and section.");
+    if (change.contains("frames") || change.contains("section") || change.contains("tag")) {
+        throw ToolError("Name the frames by frame alone, or by frames, section and tag.");
     }
     return {frameArgument(frameCount, change)};
+}
+
+// The tags a change lists, as the editor takes them: separated by commas.
+std::string tagListFrom(const json& change, const char* key)
+{
+    std::vector<std::string> tags;
+    for (const json& value : change.value(key, json::array())) {
+        const std::string tag = value.get<std::string>();
+        if (tag.find_first_not_of(" \t") == std::string::npos ||
+            tag.find_first_of(",\r\n") != std::string::npos) {
+            throw ToolError("A tag is a text without commas and line breaks.");
+        }
+        tags.push_back(tag);
+    }
+    return joined(tags);
 }
 
 std::string frameNames(const std::vector<uint32_t>& frames)
@@ -1933,7 +2087,7 @@ std::string setBackgroundMasks(const EditSession& session, const Snapshot& snaps
                                const json& change, uint32_t frameCount)
 {
     const ColorizingDMDEditorAPI* api = session.api();
-    const std::vector<uint32_t> frames = backgroundFramesFrom(api, frameCount, change);
+    const std::vector<uint32_t> frames = singleOrFramesFrom(api, frameCount, change);
     const std::string plane =
         change.value("plane", std::string(hasHdPlaneOnly(snapshot.project) ? "hd" : "sd"));
     if (plane != "sd" && plane != "hd") {
@@ -2116,6 +2270,18 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
             const std::string name = change.at("name").get<std::string>();
             made = session.setSection(frame, name);
             what = "section '" + name + "' at frame " + std::to_string(frame);
+        } else if (op == "change_tags") {
+            requireApi(api, 19, "Changing tags");
+            const std::vector<uint32_t> frames = singleOrFramesFrom(api, frameCount, change);
+            const std::string add = tagListFrom(change, "add_tags");
+            const std::string remove = tagListFrom(change, "remove_tags");
+            if (add.empty() && remove.empty()) {
+                throw ToolError("change_tags needs add_tags or remove_tags.");
+            }
+            made = session.changeFrameTags(frames, add, remove);
+            what = frameNames(frames) + ":" + (add.empty() ? "" : " tagged '" + add + "'") +
+                   (add.empty() || remove.empty() ? "" : ",") +
+                   (remove.empty() ? "" : " no longer tagged '" + remove + "'");
         } else if (op == "delete_section") {
             requireApi(api, 8, "Sections");
             // By name, as the project has it now (earlier changes of this call included).
@@ -2450,7 +2616,7 @@ std::vector<std::string> makeChanges(const EditSession& session, const Snapshot&
             ++backgroundCount;
             what = "new background " + std::to_string(background);
         } else if (op == "set_frame_background") {
-            const std::vector<uint32_t> frames = backgroundFramesFrom(api, frameCount, change);
+            const std::vector<uint32_t> frames = singleOrFramesFrom(api, frameCount, change);
             uint32_t background = CDMDPI_NONE;
             if (!change.at("background").is_null()) {
                 const long long index = change["background"].get<long long>();
@@ -2874,6 +3040,9 @@ json frameDetails(const Editor& editor, const json& arguments)
     const uint32_t frame = requireFrame(project, arguments);
     json details;
     editor.read([&](const ColorizingDMDEditorAPI* api) {
+        if (api->version >= 19) {
+            details["tags"] = frameTagsNow(api, frame);
+        }
         uint32_t pup = CDMDPI_NONE;
         uint32_t scene = CDMDPI_NONE;
         uint32_t monochrome = CDMDPI_MONOCHROME_NONE;
@@ -3001,8 +3170,10 @@ json projectColors(const Editor& editor)
 
 // ---- Proposing pictures ------------------------------------------------------------------
 
-// The frames a tool names: frames, or a section's, or (if allIfNone) every frame.
-std::vector<uint32_t> framesOf(const Snapshot& snapshot, const json& arguments, bool allIfNone)
+// The frames a tool names: frames, and a section's or a tag's (of the section with the tag, if
+// both), or (if allIfNone) every frame.
+std::vector<uint32_t> framesOf(const Editor& editor, const Snapshot& snapshot,
+                               const json& arguments, bool allIfNone)
 {
     std::vector<uint32_t> frames;
     if (arguments.contains("section")) {
@@ -3020,6 +3191,15 @@ std::vector<uint32_t> framesOf(const Snapshot& snapshot, const json& arguments, 
             if (snapshot.frames[frame].section == section) {
                 frames.push_back(frame);
             }
+        }
+    }
+    if (arguments.contains("tag")) {
+        const std::string tag = arguments["tag"].get<std::string>();
+        const std::vector<uint32_t> tagged =
+            taggedFrames(editor, static_cast<uint32_t>(snapshot.frames.size()), tag);
+        frames = arguments.contains("section") ? inBoth(frames, tagged) : tagged;
+        if (frames.empty()) {
+            throw ToolError("No frame of the section has the tag '" + tag + "'.");
         }
     }
     for (const json& value : arguments.value("frames", json::array())) {
@@ -3056,7 +3236,7 @@ json colorizeFromReference(const Editor& editor, const json& arguments)
 {
     const Snapshot snapshot = requireSnapshot(editor, false);
     const uint32_t reference = requireFrame(snapshot.project, json{{"frame", arguments.at("reference")}});
-    std::vector<uint32_t> targets = framesOf(snapshot, arguments, false);
+    std::vector<uint32_t> targets = framesOf(editor, snapshot, arguments, false);
     targets.erase(std::remove(targets.begin(), targets.end(), reference), targets.end());
     if (targets.empty()) {
         throw ToolError("Name the frames to colorize (frames or section).");
@@ -3305,7 +3485,7 @@ json proposePictures(const Editor& editor, const json& arguments)
 json varyingRegionsTool(const Editor& editor, const json& arguments)
 {
     const Snapshot snapshot = requireSnapshot(editor, true);
-    const std::vector<uint32_t> frames = framesOf(snapshot, arguments, false);
+    const std::vector<uint32_t> frames = framesOf(editor, snapshot, arguments, false);
     if (frames.size() < 2) {
         throw ToolError("Name at least two frames (frames or section) that show the same scene.");
     }
@@ -3545,7 +3725,7 @@ json pupTriggerProposalTool(const Editor& editor, const json& arguments)
 json spriteCandidatesTool(const Editor& editor, const json& arguments)
 {
     const Snapshot snapshot = requireSnapshot(editor, false);
-    const std::vector<uint32_t> frames = framesOf(snapshot, arguments, true);
+    const std::vector<uint32_t> frames = framesOf(editor, snapshot, arguments, true);
     std::vector<Plane<uint8_t>> originals;
     for (uint32_t frame : frames) {
         originals.push_back(snapshot.originals[frame]);
@@ -3743,7 +3923,10 @@ json changesSchema()
          "(original pixels) where it shows. The runtime shows the background only where the "
          "mask lets it AND the original is black: block black pixels that belong to the "
          "picture in front (a black outline in a logo) with a mask per frame. SD and HD have "
-         "masks of their own, and create_hd after it doubles the SD mask."},
+         "masks of their own, and create_hd after it doubles the SD mask. Editor API 19: op "
+         "change_tags: frame, frames, section or tag, add_tags and remove_tags (lists): the "
+         "frames' other tags stay. Every change that takes a section also takes tag: the frames "
+         "with that tag, with section those of the section."},
         {"items",
          {{"type", "object"},
           {"properties",
@@ -3761,7 +3944,10 @@ json changesSchema()
                         "set_dof_events",
                         "set_frame_lights", "set_light_effect", "set_brightness",
                         "paste_frames", "add_background", "set_frame_background",
-                        "set_background_mask"}}}},
+                        "set_background_mask", "change_tags"}}}},
+            {"tag", {{"type", "string"}}},
+            {"add_tags", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+            {"remove_tags", {{"type", "array"}, {"items", {{"type", "string"}}}}},
             {"background", {{"type", {"integer", "null"}}}},
             {"like_frame", {{"type", "integer"}}},
             {"hd", {{"type", "boolean"}}},
@@ -3845,16 +4031,18 @@ json toolList()
          {"description",
           "The project open in the ColorizingDMD editor: ROM name, frame count, shades of the "
           "original frames, plane sizes, numbers of comparison masks, sprites, backgrounds and "
-          "palettes, the sections with their first frames, the current and the selected "
-          "frames. Start here."},
+          "palettes, the sections with their first frames, the tags with how many frames have "
+          "each (editor API 19), the current and the selected frames. Start here."},
          {"inputSchema", schema(json::object())}},
         {{"name", "list_frames"},
          {"description",
           "A table of frames: duration, comparison mask, shape mode, background, number of "
-          "sprites, whether it has dynamic zones and an HD picture, trigger ID and section. "
-          "'-' means none."},
+          "sprites, whether it has dynamic zones and an HD picture, trigger ID, section and tags. "
+          "'-' means none. With tag: only the frames with that tag."},
          {"inputSchema",
           schema({{"start", {{"type", "integer"}, {"description", "First frame, default 0"}}},
+                  {"tag",
+                   {{"type", "string"}, {"description", "Only the frames with this tag"}}},
                   {"count",
                    {{"type", "integer"}, {"description", "How many, 1 to 1000, default 100"}}}})}},
         {{"name", "get_frame_image"},
@@ -3901,6 +4089,7 @@ json toolList()
          {"inputSchema",
           schema({{"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                   {"section", {{"type", "string"}}},
+                  {"tag", {{"type", "string"}, {"description", "All frames with this tag"}}},
                   {"all", {{"type", "boolean"}, {"description", "Every frame of the section"}}},
                   {"candidates",
                    {{"type", "boolean"},
@@ -4002,7 +4191,7 @@ json toolList()
                  json::array({"sequence"}))}},
         {{"name", "try_identification_changes"},
          {"description",
-          "Makes changes (identification, dynamic content, frames, HD, sections), runs the "
+          "Makes changes (identification, dynamic content, frames, HD, sections, tags), runs the "
           "sequence through libserum as run_runtime does, and takes the changes back: to check "
           "a fix before proposing it. Changes nothing in the end."},
          {"inputSchema",
@@ -4067,8 +4256,9 @@ json toolList()
          {"inputSchema", schema(json::object())}},
         {{"name", "get_frame_details"},
          {"description",
-          "What the Frame section sets for a frame beyond list_frames (editor API 15): its PUP "
-          "trigger, the scene it starts, its monochrome trigger, DOF events, sprite slots (the "
+          "What the Frame section sets for a frame beyond list_frames (editor API 15): its tags, "
+          "its PUP trigger, the scene it starts, its monochrome trigger, DOF events, sprite "
+          "slots (the "
           "sprite, the bounds it is looked for in, the offset it is drawn at), color rotations "
           "on both planes and what it does to the 4 speaker light channels."},
          {"inputSchema", schema({{"frame", {{"type", "integer"}}}}, json::array({"frame"}))}},
@@ -4107,6 +4297,7 @@ json toolList()
           schema({{"reference", {{"type", "integer"}}},
                   {"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                   {"section", {{"type", "string"}}},
+                  {"tag", {{"type", "string"}, {"description", "The frames with this tag"}}},
                   {"leftover", {{"type", "string"}, {"enum", {"nearby", "colors", "keep"}}}},
                   {"radius", {{"type", "integer"}}},
                   {"colors", {{"type", "object"}}},
@@ -4168,6 +4359,7 @@ json toolList()
          {"inputSchema",
           schema({{"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                   {"section", {{"type", "string"}}},
+                  {"tag", {{"type", "string"}, {"description", "The frames with this tag"}}},
                   {"gap", {{"type", "integer"}, {"description", "Pixels between parts of one "
                                                                 "region, 0 to 8, default 1"}}}})}},
         {{"name", "dump_proposal"},
@@ -4217,6 +4409,7 @@ json toolList()
          {"inputSchema",
           schema({{"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                   {"section", {{"type", "string"}}},
+                  {"tag", {{"type", "string"}, {"description", "The frames with this tag"}}},
                   {"min_pixels", {{"type", "integer"}, {"description", "Default 6"}}},
                   {"min_frames", {{"type", "integer"}, {"description", "Default 3"}}},
                   {"min_positions", {{"type", "integer"}, {"description", "Default 2"}}},
@@ -4472,6 +4665,17 @@ std::string serverInstructions()
            "in between, the PUP plugin only after another trigger: say so for triggers on many "
            "frames. Apply with apply_pup_triggers when the author agrees; the bitmaps can stay "
            "in the pack, for players without the colorization.\n\n"
+           "Tags (editor API 19): authors tag frames to group them (Multiball) or to say what "
+           "they need (review required), and name a tag to tell you which frames to work on or "
+           "to take as an example. project_summary lists the tags, list_frames and "
+           "get_contact_sheet show the frames of one, and most tools and changes that take a "
+           "section take a tag too. Match a tag the author names loosely to the project's own, "
+           "and ask when several fit. Frames of a reference tag are examples: read them, do not "
+           "change them. You tag frames with the change change_tags: when the author asks for "
+           "it, that is their agreement; otherwise propose it, for example review required on "
+           "frames you are unsure about, in the same call as the changes to them. Use a tag the "
+           "project has before you make a new one, and remove a tag only when asked. The author "
+           "lists the frames of a tag with the frame filter.\n\n"
            "Sprites: use as few as possible, as they cost libserum more than dynamic zones. A "
            "mask and dynamic zones come first. A sprite is needed where a figure with colors of "
            "its own moves over a background that changes by chance, so that no frame can hold "
