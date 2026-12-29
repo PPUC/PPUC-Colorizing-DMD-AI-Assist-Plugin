@@ -67,6 +67,9 @@ This is your decision for your colorization, not a condition of the plugin's own
   example ("colorize the frames tagged Multiball like those tagged Multiball done"), and tags
   frames itself, for example `review required` (the change `change_tags`; needs editor API
   version 19). The editor's frame filter lists the frames of a tag.
+- Skills: how you work, written down for the assistant, and passed on to other authors as a file
+  (`list_skills`, `get_skill`, `save_skill`; see "Skills" below; saving, importing and exporting
+  need editor API version 20).
 
 ## Build
 
@@ -113,6 +116,32 @@ mask, dynamic zones; enlarged with a pixel grid), `get_selection`, `show_frames`
 `find_identification_conflicts`, `get_frame_text`, `identify_original`, `run_runtime`,
 `try_identification_changes` and `apply_identification_changes` (which also take the HD,
 frame and section changes), and `hd_survey`.
+
+### Skills
+
+A skill is a text that tells the assistant how you want a kind of work done, for example how you
+colorize score screens. Skills belong to you, not to a project.
+
+- **Save one:** ask the assistant, for example "save how we just did the score screens as a
+  skill". The editor shows you the text; change what you like, and press `Save`. Nothing is saved
+  without that.
+- **Use it:** the assistant reads a skill when its description fits the work, or when you name it.
+  In Claude Code each one is a slash command too (`/mcp__colorizingdmd__<name>`; new ones appear
+  after connecting again).
+- **Manage them:** `Plugins -> AI Assist: Skills...` shows each skill with its whole text, turns it
+  off and on, imports, exports and deletes.
+- **Pass one on:** `Export...` writes one file (`<name>.skill.md`). Read the text first and take out
+  what is not meant for others; that changes the file only, not your own skill. It has to name an
+  author and a license.
+- **Import one:** `Import...` shows the whole text of the file. A skill tells your assistant what to
+  do, so read it and import it only if you trust who wrote it. A text with characters that do not
+  show is refused, as it could say more than you see.
+
+A skill does not replace your agreement to changes, nor the license a project needs. The files are
+`<name>/SKILL.md`, the format of Claude's skills, in the folder `skills` of the editor's user data
+(`~/Library/Application Support/ppuc.org/PPUC Colorizing DMD` on macOS,
+`%APPDATA%\ppuc.org\PPUC Colorizing DMD` on Windows, `~/.local/share/ppuc.org/PPUC Colorizing DMD`
+on Linux). An update of the plugin leaves them alone.
 
 Identification: when a wrong frame or no frame shows (players report a score that is not
 shown after the game, say), ask Claude to find out why. It looks for masks that compare

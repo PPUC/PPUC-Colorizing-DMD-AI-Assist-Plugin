@@ -38,6 +38,10 @@ add_library(AIAssistPlugin MODULE
     src/PupPack.h
     src/Retheme.cpp
     src/Retheme.h
+    src/SkillWindows.cpp
+    src/SkillWindows.h
+    src/Skills.cpp
+    src/Skills.h
     src/Tools.cpp
     src/Tools.h
 )
@@ -98,6 +102,7 @@ if(BUILD_TESTING)
         tests/ProposalTests.cpp src/Proposal.cpp
         tests/PupPackTests.cpp src/PupPack.cpp
         tests/PicturesTests.cpp tests/BackgroundsTests.cpp tests/TagsTests.cpp
+        tests/SkillsTests.cpp src/Skills.cpp src/SkillWindows.cpp
         tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE

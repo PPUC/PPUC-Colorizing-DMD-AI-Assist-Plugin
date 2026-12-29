@@ -19,6 +19,8 @@
 
 #include "Editor.h"
 #include "McpServer.h"
+#include "Skills.h"
+#include "SkillWindows.h"
 #include "Tools.h"
 
 namespace {
@@ -30,6 +32,8 @@ const MsgPluginAPI* g_msgApi = nullptr;
 uint32_t g_endpoint = 0;
 const ColorizingDMDEditorAPI* g_editorApi = nullptr;
 LoggingPluginAPI* g_logging = nullptr;
+std::unique_ptr<aiassist::SkillStore> g_skillStore;
+std::unique_ptr<aiassist::SkillWindows> g_skillWindows;
 std::unique_ptr<aiassist::McpServer> g_server;
 std::string g_token;
 
@@ -142,10 +146,20 @@ bool setSettingsTab()
          "license and the signature in File -> Project Settings; AI Assist may then change the "
          "project, and both stay fixed for it.",
          CDMDPI_FIELD_NOTE, nullptr, nullptr, nullptr},
+        {"skills",
+         "How you work, written down for the assistant: Plugins -> AI Assist: Skills...",
+         CDMDPI_FIELD_NOTE, nullptr, nullptr, nullptr},
     };
     return g_editorApi->SetSettingsTab(g_endpoint, "AI Assist", fields,
                                        sizeof(fields) / sizeof(fields[0]), nullptr, nullptr,
                                        nullptr) != 0;
+}
+
+void MSGPIAPI onSkillsEntry(void*)
+{
+    if (g_skillWindows) {
+        g_skillWindows->showList();
+    }
 }
 
 // The author wants to be asked about the project's license, also after declining.
@@ -211,6 +225,14 @@ MSGPI_EXPORT void MSGPIAPI AIAssistPluginLoad(const uint32_t endpointId, const M
         port = kDefaultPort;
     }
 
+    g_skillStore = std::make_unique<aiassist::SkillStore>(aiassist::defaultSkillFolder());
+    g_skillWindows =
+        std::make_unique<aiassist::SkillWindows>(g_editorApi, endpointId, *g_skillStore);
+    aiassist::useSkills(g_skillStore.get(), g_skillWindows.get());
+    if (g_editorApi->version >= aiassist::kSkillWindowsApi) {
+        g_editorApi->AddMenuEntry(endpointId, "AI Assist: Skills...", &onSkillsEntry, nullptr);
+    }
+
     g_server = std::make_unique<aiassist::McpServer>(
         [](const std::string& name, const std::string& arguments) {
             const aiassist::Editor editor(g_editorApi, g_endpoint, &runOnMainThread);
@@ -264,6 +286,10 @@ MSGPI_EXPORT void MSGPIAPI AIAssistPluginUnload()
         stopper.join();
         g_server.reset();
     }
+    // Its windows close without calling back, as the plugin unloads.
+    aiassist::useSkills(nullptr, nullptr);
+    g_skillWindows.reset();
+    g_skillStore.reset();
     g_editorApi = nullptr;
     g_logging = nullptr;
     g_msgApi = nullptr;

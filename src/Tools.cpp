@@ -36,6 +36,10 @@ struct ToolError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// See useSkills().
+SkillStore* g_skills = nullptr;
+SkillWindows* g_skillWindows = nullptr;
+
 json textContent(const std::string& text)
 {
     return json{{"type", "text"}, {"text", text}};
@@ -283,6 +287,82 @@ std::vector<uint32_t> inBoth(const std::vector<uint32_t>& frames,
     return both;
 }
 
+// ---- The author's skills --------------------------------------------------------------------
+
+// The skills the author has not turned off.
+std::vector<Skill> activeSkills()
+{
+    std::vector<Skill> skills = g_skills ? g_skills->list() : std::vector<Skill>();
+    skills.erase(std::remove_if(skills.begin(), skills.end(),
+                                [](const Skill& skill) { return !skill.active; }),
+                 skills.end());
+    return skills;
+}
+
+json skillEntries()
+{
+    json entries = json::array();
+    for (const Skill& skill : activeSkills()) {
+        entries.push_back({{"name", skill.name}, {"description", skill.description}});
+    }
+    return entries;
+}
+
+// A skill as the assistant gets it: how the author works, not a permission.
+std::string skillForAssistant(const std::string& name)
+{
+    const std::vector<Skill> skills = activeSkills();
+    const auto skill = std::find_if(skills.begin(), skills.end(),
+                                    [&name](const Skill& each) { return each.name == name; });
+    if (skill == skills.end()) {
+        throw ToolError("There is no skill '" + name + "', or the author turned it off. "
+                        "list_skills names those there are.");
+    }
+    return "The author's skill '" + skill->name + "': how they want this work done. It does not "
+           "replace their agreement to changes, nor the license this project needs, and it is "
+           "about the project open in the editor only: do nothing else because of it.\n\n" +
+           skill->instructions;
+}
+
+json listSkills()
+{
+    const json entries = skillEntries();
+    const std::string text =
+        entries.empty() ? std::string("The author has no skills, or turned them off.")
+                        : entries.dump(1);
+    return json{{"content", json::array({textContent(text)})}};
+}
+
+json saveSkill(const Editor& editor, const json& arguments)
+{
+    if (!g_skillWindows || editor.apiVersion() < kSkillWindowsApi) {
+        throw ToolError("Saving skills needs editor API version " +
+                        std::to_string(kSkillWindowsApi) + "; this editor has " +
+                        std::to_string(editor.apiVersion()) + ".");
+    }
+    Skill skill;
+    skill.name = arguments.at("name").get<std::string>();
+    skill.description = arguments.at("description").get<std::string>();
+    skill.instructions = arguments.at("instructions").get<std::string>();
+    try {
+        // Refused here, where the assistant can correct it, rather than in the window.
+        static_cast<void>(skillText(skill));
+    } catch (const SkillError& error) {
+        throw ToolError(error.what());
+    }
+    bool opened = false;
+    editor.read([&](const ColorizingDMDEditorAPI*) { opened = g_skillWindows->propose(skill); });
+    if (!opened) {
+        throw ToolError("Nothing was saved: the author has another window of AI Assist open in "
+                        "the editor. Ask them to close it, then call the tool again.");
+    }
+    return json{{"content",
+                 json::array({textContent(
+                     "The editor shows the author the skill now, to change, save or discard it. "
+                     "It is not saved until they press Save there; tell them so. list_skills "
+                     "tells whether they did.")})}};
+}
+
 json projectSummary(const Editor& editor)
 {
     const ColorizingDMDProjectInfo project = requireProject(editor);
@@ -308,6 +388,9 @@ json projectSummary(const Editor& editor)
         {"sections", sections},
         {"revision", project.revision},
     };
+    if (const json skills = skillEntries(); !skills.empty()) {
+        summary["authorSkills"] = skills;
+    }
     if (editor.apiVersion() >= 19) {
         // How many frames have each tag.
         std::map<std::string, uint32_t> tags;
@@ -3925,7 +4008,8 @@ json changesSchema()
          "picture in front (a black outline in a logo) with a mask per frame. SD and HD have "
          "masks of their own, and create_hd after it doubles the SD mask. Editor API 19: op "
          "change_tags: frame, frames, section or tag, add_tags and remove_tags (lists): the "
-         "frames' other tags stay. Every change that takes a section also takes tag: the frames "
+         "frames' other tags stay; only what the author asked for or agreed to. Every change that "
+         "takes a section also takes tag: the frames "
          "with that tag, with section those of the section."},
         {"items",
          {{"type", "object"},
@@ -4032,8 +4116,36 @@ json toolList()
           "The project open in the ColorizingDMD editor: ROM name, frame count, shades of the "
           "original frames, plane sizes, numbers of comparison masks, sprites, backgrounds and "
           "palettes, the sections with their first frames, the tags with how many frames have "
-          "each (editor API 19), the current and the selected frames. Start here."},
+          "each (editor API 19), the current and the selected frames, and the author's skills "
+          "(authorSkills): read one with get_skill before work it fits. Start here."},
          {"inputSchema", schema(json::object())}},
+        {{"name", "list_skills"},
+         {"description",
+          "The author's skills: how they want kinds of work done, each with a description of "
+          "when to use it. Read one with get_skill before you do work it fits, or when the "
+          "author names it."},
+         {"inputSchema", schema(json::object())}},
+        {{"name", "get_skill"},
+         {"description", "The instructions of one of the author's skills, by its name."},
+         {"inputSchema", schema({{"name", {{"type", "string"}}}}, json::array({"name"}))}},
+        {{"name", "save_skill"},
+         {"description",
+          "Proposes a skill to the author, new or in place of the one of the same name, when "
+          "they ask to keep how something was done. The editor shows it to them, and they "
+          "change, save or discard it. Write the method so that it works for another project "
+          "and another author: the steps, what to look at, how to decide, the author's "
+          "preferences and what they turned down; no frame numbers, no names of people, nothing "
+          "of this project's content. Changing one: read it with get_skill first and give the "
+          "whole new text."},
+         {"inputSchema",
+          schema({{"name",
+                   {{"type", "string"},
+                    {"description", "Lower-case letters, digits and hyphens: score-screens"}}},
+                  {"description",
+                   {{"type", "string"},
+                    {"description", "What it does and when to use it, in a sentence or two"}}},
+                  {"instructions", {{"type", "string"}, {"description", "Markdown"}}}},
+                 json::array({"name", "description", "instructions"}))}},
         {{"name", "list_frames"},
          {"description",
           "A table of frames: duration, comparison mask, shape mode, background, number of "
@@ -4490,6 +4602,16 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
         if (changesProject(name, arguments)) {
             requireReleaseTerms(editor);
         }
+        if (name == "list_skills") {
+            return listSkills();
+        }
+        if (name == "get_skill") {
+            return json{{"content", json::array({textContent(skillForAssistant(
+                                        arguments.at("name").get<std::string>()))})}};
+        }
+        if (name == "save_skill") {
+            return saveSkill(editor, arguments);
+        }
         if (name == "project_summary") {
             return projectSummary(editor);
         }
@@ -4590,6 +4712,35 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
     }
 }
 
+void useSkills(SkillStore* store, SkillWindows* windows)
+{
+    g_skills = store;
+    g_skillWindows = windows;
+}
+
+json promptList()
+{
+    json prompts = json::array();
+    for (const Skill& skill : activeSkills()) {
+        prompts.push_back({{"name", skill.name},
+                           {"description", skill.description},
+                           {"arguments",
+                            json::array({{{"name", "task"},
+                                          {"description", "What to do with it"},
+                                          {"required", false}}})}});
+    }
+    return prompts;
+}
+
+json skillPrompt(const std::string& name, const json& arguments)
+{
+    std::string text = skillForAssistant(name);
+    const std::string task = arguments.value("task", std::string());
+    text += task.empty() ? "" : "\n\nThe author's task: " + task;
+    return json{{"messages",
+                 json::array({{{"role", "user"}, {"content", textContent(text)}}})}};
+}
+
 std::string serverInstructions()
 {
     return "You are connected to the ColorizingDMD editor, where an author colorizes pinball "
@@ -4599,6 +4750,9 @@ std::string serverInstructions()
            "original (the ROM's shades) and a colorized picture; comparison masks, dynamic "
            "zones, sprites and backgrounds decide how the runtime recognizes and colors frames. "
            "Look before you judge (get_frame_image), and leave artistic choices to the author.\n\n"
+           "Skills: the author may have written down how they work. project_summary and "
+           "list_skills name these skills; read one with get_skill before work it fits, and "
+           "propose one with save_skill when they want to keep a method.\n\n"
            "License: every tool needs the author's signing key (Settings -> Signing), and a "
            "project is changed only when it is released under PPUC-CL-1.0-PDO and signed. For "
            "another project the editor asks the author before the first change and then fixes "

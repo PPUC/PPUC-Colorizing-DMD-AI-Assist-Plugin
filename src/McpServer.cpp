@@ -129,13 +129,20 @@ std::string McpServer::handle(const std::string& body, bool& onlyNotifications)
                                    asked == "2024-11-05";
                 responses.push_back(resultResponse(
                     id, {{"protocolVersion", known ? asked : std::string(kProtocolVersion)},
-                         {"capabilities", {{"tools", json::object()}}},
+                         {"capabilities",
+                          {{"tools", json::object()}, {"prompts", json::object()}}},
                          {"serverInfo", {{"name", "colorizingdmd-ai-assist"}, {"version", "0.1.0"}}},
                          {"instructions", serverInstructions()}}));
             } else if (method == "ping") {
                 responses.push_back(resultResponse(id, json::object()));
             } else if (method == "tools/list") {
                 responses.push_back(resultResponse(id, {{"tools", toolList()}}));
+            } else if (method == "prompts/list") {
+                responses.push_back(resultResponse(id, {{"prompts", promptList()}}));
+            } else if (method == "prompts/get") {
+                responses.push_back(resultResponse(
+                    id, skillPrompt(params.value("name", std::string()),
+                                    params.value("arguments", json::object()))));
             } else if (method == "tools/call") {
                 const std::string name = params.value("name", std::string());
                 const std::string arguments = params.value("arguments", json::object()).dump();
