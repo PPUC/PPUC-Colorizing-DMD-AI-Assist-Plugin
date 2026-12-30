@@ -49,6 +49,9 @@ This is your decision for your colorization, not a condition of the plugin's own
 - New projects from a ROM: when wpc-re recorded the dump, it also proposes the comparison masks
   and dynamic zones and has checked them against every recorded frame (`dump_proposal`, the
   change `apply_dump_proposal`, one undoable step). Frames that have a mask stay as they are.
+  A proposal by scenes (its default since the end of 2026) also sets shape modes, and its zones
+  cover the whole frame as layers of color for the numbers, the texts and the picture. Frames you
+  have painted in more than one color per shade are left as they are, unless you ask for them.
 - PUP packs: the bitmaps on which a pack plays its videos (`PupCapture/<n>.bmp`) are found in the
   project's frames, which then fire the trigger from Serum (`pup_trigger_proposal`, the change
   `apply_pup_triggers`, one undoable step; needs editor API version 15).

@@ -18,7 +18,8 @@
 
 namespace aiassist {
 
-// Of a frame: what changes in it and becomes a dynamic zone.
+// Of a frame: what becomes a dynamic zone, as it changes (version 1), or a layer of color: the
+// numbers, the texts, the picture (version 2).
 struct ProposedZone {
     std::string cause;
     // Index into DumpProposal::areas.
@@ -35,6 +36,8 @@ struct ProposedFrame {
     bool check = false;
     // Something changes in it, but no mask was found that hides it and is safe.
     bool open = false;
+    // Version 2: compared by what is lit, not by its shades.
+    bool shape = false;
 };
 
 // A figure that moves across other lit things.
@@ -57,6 +60,10 @@ struct ProposedScene {
 
 struct DumpProposal {
     std::string game;
+    // Version 2, propose.py's way since 2026-12-29: masks leave a strip open that tells the
+    // scene, and the zones of each frame, also of those without a mask, cover the whole
+    // display, so that the ROM's frame is shown whatever the project's frame looks like.
+    bool byScene = false;
     uint32_t width = 0;
     uint32_t height = 0;
     // Planes of width x height: 1 where the comparison ignores, or the area is.
@@ -79,6 +86,9 @@ struct ProposalMatch {
     std::vector<const ProposedFrame*> frames;
     // Per mask of the proposal the project frames for it, without those that have a mask.
     std::vector<std::vector<uint32_t>> byMask;
+    // The frames without a mask that get a shape mode or zones (version 2 only), also without
+    // those that have a mask.
+    std::vector<uint32_t> unmasked;
     // Per scene the project frames it is about.
     std::vector<std::vector<uint32_t>> byScene;
     uint32_t found = 0;
@@ -95,5 +105,12 @@ struct ProposalMatch {
                                                const Plane<uint16_t>& colorized,
                                                const std::vector<uint8_t>& area,
                                                const std::vector<uint16_t>& fallback);
+
+// Whether an area can become a zone in these colors without changing how the frame looks: each
+// of its pixels that is in no zone yet (255 in zones, of the colorized plane's size) has the
+// color of its shade. A frame the author painted has not, and a zone would cover the painting.
+[[nodiscard]] bool keepsLook(const Plane<uint8_t>& original, const Plane<uint16_t>& colorized,
+                             const std::vector<uint8_t>& zones, const std::vector<uint8_t>& area,
+                             const std::vector<uint16_t>& colors);
 
 }  // namespace aiassist

@@ -63,6 +63,7 @@ ProposedFrame frameFrom(const json& value, const DumpProposal& proposal)
     frame.recorded = value.at("frames").get<uint32_t>();
     frame.check = value.value("check", false);
     frame.open = value.value("open", false);
+    frame.shape = proposal.byScene && value.at("shape").get<bool>();
     return frame;
 }
 
@@ -100,11 +101,13 @@ std::optional<DumpProposal> parseProposal(const std::string& text, std::string& 
 {
     try {
         const json file = json::parse(text);
-        if (file.at("version").get<int>() != 1) {
+        const int version = file.at("version").get<int>();
+        if (version != 1 && version != 2) {
             error = "The proposal is of a version this plugin does not read.";
             return std::nullopt;
         }
         DumpProposal proposal;
+        proposal.byScene = version == 2;
         proposal.game = file.at("game").get<std::string>();
         proposal.width = file.at("width").get<uint32_t>();
         proposal.height = file.at("height").get<uint32_t>();
@@ -162,6 +165,8 @@ ProposalMatch matchProposal(const DumpProposal& proposal, const Snapshot& snapsh
         }
         if (found->second.mask) {
             match.byMask[*found->second.mask].push_back(frame);
+        } else if (proposal.byScene) {
+            match.unmasked.push_back(frame);
         }
         const auto inScenes = scenes.find(hash);
         if (inScenes != scenes.end()) {
@@ -213,6 +218,32 @@ std::vector<uint16_t> zoneColors(const Plane<uint8_t>& original,
         }
     }
     return colors;
+}
+
+bool keepsLook(const Plane<uint8_t>& original, const Plane<uint16_t>& colorized,
+               const std::vector<uint8_t>& zones, const std::vector<uint8_t>& area,
+               const std::vector<uint16_t>& colors)
+{
+    if (original.empty() || colorized.width < original.width ||
+        colorized.height < original.height || area.size() != original.pixels.size() ||
+        zones.size() != colorized.pixels.size()) {
+        return false;
+    }
+    const uint32_t scaleX = colorized.width / original.width;
+    const uint32_t scaleY = colorized.height / original.height;
+    for (uint32_t y = 0; y < original.height * scaleY; ++y) {
+        for (uint32_t x = 0; x < original.width * scaleX; ++x) {
+            const std::size_t pixel = static_cast<std::size_t>(y) * colorized.width + x;
+            const std::size_t dot =
+                static_cast<std::size_t>(y / scaleY) * original.width + x / scaleX;
+            const uint8_t shade = original.pixels[dot];
+            if (zones[pixel] == 255 && area[dot] &&
+                (shade >= colors.size() || colorized.pixels[pixel] != colors[shade])) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace aiassist

@@ -99,7 +99,7 @@ if(BUILD_TESTING)
     add_executable(aiassist_tests tests/RethemeTests.cpp src/Retheme.cpp
         tests/IdentifyTests.cpp src/Identify.cpp
         tests/AnalysisTests.cpp src/Analysis.cpp
-        tests/ProposalTests.cpp src/Proposal.cpp
+        tests/ProposalTests.cpp tests/ApplyProposalTests.cpp src/Proposal.cpp
         tests/PupPackTests.cpp src/PupPack.cpp
         tests/PicturesTests.cpp tests/BackgroundsTests.cpp tests/TagsTests.cpp
         tests/SkillsTests.cpp src/Skills.cpp src/SkillWindows.cpp

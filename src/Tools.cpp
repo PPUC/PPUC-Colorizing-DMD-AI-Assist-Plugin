@@ -1742,10 +1742,26 @@ std::vector<uint32_t> numbersFrom(const json& arguments, const char* key)
     return arguments.value(key, std::vector<uint32_t>{});
 }
 
+std::string framesText(const std::vector<uint32_t>& frames, std::size_t limit = 12)
+{
+    std::string text;
+    for (std::size_t index = 0; index < frames.size() && index < limit; ++index) {
+        text += (index ? ", " : "") + std::to_string(frames[index]);
+    }
+    if (frames.size() > limit) {
+        text += " ... (" + std::to_string(frames.size()) + ")";
+    }
+    return text.empty() ? std::string("-") : text;
+}
+
+enum class Zones { made, painted, refused };
+
 // The areas as dynamic zones of the frame, each in the next set the frame does not use, in
-// the colors the frame has there: it looks as before, and shows what the ROM shows.
-bool addZones(const EditSession& session, const Snapshot& snapshot, uint32_t frame,
-              const std::vector<const std::vector<uint8_t>*>& areas)
+// the colors the frame has there: it looks as before, and shows what the ROM shows. Pixels in a
+// zone already stay in it. With keepPainted nothing is done to a frame that would look
+// different, as it was painted in more than one color per shade.
+Zones addZones(const EditSession& session, const Snapshot& snapshot, uint32_t frame,
+               const std::vector<const std::vector<uint8_t>*>& areas, bool keepPainted = false)
 {
     const ColorizingDMDEditorAPI* api = session.api();
     const Plane<uint8_t>& original = snapshot.originals[frame];
@@ -1762,7 +1778,7 @@ bool addZones(const EditSession& session, const Snapshot& snapshot, uint32_t fra
     std::vector<uint16_t> plain(snapshot.project.colorCount);
     api->GetPlainColors(plain.data(), static_cast<uint32_t>(plain.size()));
     if (zones.empty() || width < original.width || height < original.height) {
-        return false;
+        return Zones::refused;
     }
     const uint32_t sx = width / original.width;
     const uint32_t sy = height / original.height;
@@ -1772,25 +1788,33 @@ bool addZones(const EditSession& session, const Snapshot& snapshot, uint32_t fra
     }
     std::vector<std::pair<uint32_t, std::vector<uint16_t>>> colors;
     for (const std::vector<uint8_t>* area : areas) {
-        if (set >= CDMDPI_DYNAMIC_SETS) {
-            return false;
+        const std::vector<uint16_t> own = zoneColors(original, colorized, *area, plain);
+        if (keepPainted && !keepsLook(original, colorized, zones, *area, own)) {
+            return Zones::painted;
         }
+        bool used = false;
         for (uint32_t y = 0; y < original.height * sy; ++y) {
             for (uint32_t x = 0; x < original.width * sx; ++x) {
                 uint8_t& zone = zones[static_cast<std::size_t>(y) * width + x];
                 if (zone == 255 &&
                     (*area)[static_cast<std::size_t>(y / sy) * original.width + x / sx]) {
+                    if (set >= CDMDPI_DYNAMIC_SETS) {
+                        return Zones::refused;
+                    }
                     zone = static_cast<uint8_t>(set);
+                    used = true;
                 }
             }
         }
-        colors.emplace_back(set++, zoneColors(original, colorized, *area, plain));
+        if (used) {
+            colors.emplace_back(set++, own);
+        }
     }
-    bool made = session.setDynamicZones(frame, zones);
+    bool made = colors.empty() || session.setDynamicZones(frame, zones);
     for (const auto& [index, values] : colors) {
         made = made && session.setDynamicColors(frame, index, values);
     }
-    return made;
+    return made ? Zones::made : Zones::refused;
 }
 
 // The change apply_dump_proposal. Counts the masks it adds and the frames it deletes.
@@ -1827,7 +1851,7 @@ std::string applyProposal(const EditSession& session, const Snapshot& snapshot,
         }
         const std::vector<uint8_t>& hidden = proposal.scenes[scene].mask;
         if (!session.addComparisonMask(hidden, {frames.front()}) ||
-            !addZones(session, snapshot, frames.front(), {&hidden})) {
+            addZones(session, snapshot, frames.front(), {&hidden}) != Zones::made) {
             refuse("the mask or zones of effect " + std::to_string(effect));
         }
         ++maskCount;
@@ -1842,6 +1866,34 @@ std::string applyProposal(const EditSession& session, const Snapshot& snapshot,
     }
     uint32_t added = 0;
     uint32_t changed = 0;
+    const bool keepPainted = proposal.byScene && !change.value("painted", false);
+    std::vector<uint32_t> painted;
+    // The frames' zones; those that got them, without the painted ones that stay as they are.
+    const auto zoned = [&](const std::vector<uint32_t>& frames) {
+        std::vector<uint32_t> done;
+        for (uint32_t frame : frames) {
+            std::vector<const std::vector<uint8_t>*> areas;
+            for (const ProposedZone& zone : match.frames[frame]->zones) {
+                areas.push_back(&proposal.areas[zone.area]);
+            }
+            const Zones result = areas.empty() ? Zones::made
+                                               : addZones(session, snapshot, frame, areas,
+                                                          keepPainted);
+            if (result == Zones::refused) {
+                refuse("the dynamic zones of frame " + std::to_string(frame));
+            }
+            (result == Zones::made ? done : painted).push_back(frame);
+        }
+        changed += static_cast<uint32_t>(done.size());
+        return done;
+    };
+    const auto compareShapes = [&](const std::vector<uint32_t>& frames, uint32_t mask) {
+        for (uint32_t frame : frames) {
+            if (match.frames[frame]->shape && !session.setFrameComparison(frame, mask, true)) {
+                refuse("the shape mode of frame " + std::to_string(frame));
+            }
+        }
+    };
     for (uint32_t mask = 0; mask < proposal.masks.size(); ++mask) {
         if (change.contains("masks") &&
             std::find(masks.begin(), masks.end(), mask) == masks.end()) {
@@ -1853,24 +1905,19 @@ std::string applyProposal(const EditSession& session, const Snapshot& snapshot,
                 frames.push_back(frame);
             }
         }
+        frames = zoned(frames);
         if (frames.empty()) {
             continue;
         }
         if (!session.addComparisonMask(proposal.masks[mask], frames)) {
             refuse("mask " + std::to_string(mask) + " of the proposal (a project has at most 64)");
         }
+        compareShapes(frames, maskCount);
         ++maskCount;
         ++added;
-        for (uint32_t frame : frames) {
-            std::vector<const std::vector<uint8_t>*> areas;
-            for (const ProposedZone& zone : match.frames[frame]->zones) {
-                areas.push_back(&proposal.areas[zone.area]);
-            }
-            if (!areas.empty() && !addZones(session, snapshot, frame, areas)) {
-                refuse("the dynamic zones of frame " + std::to_string(frame));
-            }
-            ++changed;
-        }
+    }
+    if (!change.contains("masks")) {
+        compareShapes(zoned(match.unmasked), CDMDPI_NONE);
     }
     if (!dropped.empty()) {
         std::sort(dropped.begin(), dropped.end());
@@ -1881,7 +1928,10 @@ std::string applyProposal(const EditSession& session, const Snapshot& snapshot,
     }
     return text + std::to_string(added) + " masks and their dynamic zones for " +
            std::to_string(changed) + " frames, " + std::to_string(dropped.size()) +
-           " frames deleted";
+           " frames deleted" +
+           (painted.empty() ? std::string()
+                            : "; left as they are, as the zones would cover what is painted "
+                              "in them: " + framesText(painted, 100));
 }
 
 // ---- PUP packs -------------------------------------------------------------------------
@@ -2947,18 +2997,6 @@ std::array<uint32_t, 4> shapeBox(const Plane<uint8_t>& shape)
     return box[2] ? box : std::array<uint32_t, 4>{0, 0, 0, 0};
 }
 
-std::string framesText(const std::vector<uint32_t>& frames, std::size_t limit = 12)
-{
-    std::string text;
-    for (std::size_t index = 0; index < frames.size() && index < limit; ++index) {
-        text += (index ? ", " : "") + std::to_string(frames[index]);
-    }
-    if (frames.size() > limit) {
-        text += " ... (" + std::to_string(frames.size()) + ")";
-    }
-    return text.empty() ? std::string("-") : text;
-}
-
 json spritesAndBackgrounds(const Editor& editor)
 {
     const ColorizingDMDProjectInfo project = requireProject(editor);
@@ -3638,6 +3676,17 @@ json dumpProposalTool(const Editor& editor, const json& arguments)
              << std::count(proposal.masks[mask].begin(), proposal.masks[mask].end(), 1) << "; "
              << framesText(match.byMask[mask]) << '\n';
     }
+    if (proposal.byScene) {
+        const auto shapes = std::count_if(
+            match.frames.begin(), match.frames.end(),
+            [](const ProposedFrame* frame) { return frame && frame->shape; });
+        text << "without a mask: " << framesText(match.unmasked) << "\n\n"
+             << "This proposal finds the scene, not the picture: a mask leaves open what tells "
+                "the scene, " << shapes << " frames are compared in shape mode, and the dynamic "
+                "zones cover the whole display as layers of color (numbers, texts, the "
+                "picture). Frames painted in more than one color per shade are left as they "
+                "are, as the zones would cover the painting.\n";
+    }
     std::vector<uint32_t> check;
     std::vector<uint32_t> open;
     for (uint32_t frame = 0; frame < match.frames.size(); ++frame) {
@@ -3648,7 +3697,9 @@ json dumpProposalTool(const Editor& editor, const json& arguments)
             open.push_back(frame);
         }
     }
-    text << "\nFrames to look at, as more than numbers differs under their mask: "
+    text << (proposal.byScene
+                 ? "\nFrames to look at, as they also stand for frames of another effect: "
+                 : "\nFrames to look at, as more than numbers differs under their mask: ")
          << framesText(check, 100) << "\nFrames with something that changes, but no safe mask: "
          << framesText(open, 100) << '\n';
     text << "\nScenes in which things move by chance or the player's hand (effect; its frames; "
@@ -3971,7 +4022,10 @@ json changesSchema()
          "op apply_dump_proposal: path (of a dump_proposal file), masks (its masks to take, "
          "default all), scenes (effects of its scenes the author wants as one frame, default "
          "none: their other frames are deleted): adds the masks and gives the frames their "
-         "dynamic zones in the colors they have; frames with a mask stay as they are. "
+         "dynamic zones in the colors they have; frames with a mask stay as they are. A "
+         "proposal by scenes also sets shape modes and, with all masks, the frames without "
+         "one; its zones cover the whole frame, so painted frames are left as they are "
+         "(painted: true takes them too: one color per shade and zone is shown then). "
          "Editor API 15: op capture_sprite: frame, area (original pixels) or rows ('#' the "
          "pixels to take), name (a new sprite, 1-31 bytes) or sprite (to capture anew); its "
          "first detection area is the whole capture, frames get it with set_frame_sprites. op "
@@ -4060,6 +4114,7 @@ json changesSchema()
             {"path", {{"type", "string"}}},
             {"triggers", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
             {"inactive", {{"type", "boolean"}}},
+            {"painted", {{"type", "boolean"}}},
             {"other_shades", {{"type", "boolean"}}},
             {"replace", {{"type", "boolean"}}},
             {"masks", {{"type", "array"}, {"items", {{"type", "integer"}}}}},

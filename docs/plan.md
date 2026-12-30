@@ -155,6 +155,12 @@ project's size (128x16 to 256x64) and shades (4, 16, 64). `dump_proposal` reads 
 not tied to a maker either, but only wpc-re writes it so far, for 128x32. Dumps of 128x16 are not
 matched yet, as the editor stores those frames padded to 128x32.
 
+The file has two versions. In version 1 a mask hides what changes, and only that gets zones. In
+version 2 (`byScene`) a mask leaves open what tells the scene, each frame says whether it is
+compared in shape mode, and the zones of every frame, also of those without a mask, cover the
+whole display. A zone shows one color per shade, so frames the author has painted are left as they
+are. Tried with libserum on two games: every recorded frame is found and shown with the ROM's dots.
+
 ### Retheming template
 
 Retheming gives a game a new look while keeping what an existing colorization already solved:

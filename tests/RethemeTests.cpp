@@ -223,6 +223,7 @@ void testChoices()
 void runIdentifyTests();
 void runAnalysisTests();
 void runProposalTests();
+void runApplyProposalTests();
 void runPupPackTests();
 void runTermsTests();
 void runPicturesTests();
@@ -241,6 +242,7 @@ int main()
     runIdentifyTests();
     runAnalysisTests();
     runProposalTests();
+    runApplyProposalTests();
     runPupPackTests();
     runTermsTests();
     runPicturesTests();

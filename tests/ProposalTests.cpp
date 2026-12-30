@@ -101,6 +101,45 @@ void testColors()
     expect(colors == std::vector<uint16_t>{0, 0xf800, 0x07e0, 0xffff, 5}, "the zone's colors");
 }
 
+// Version 2: shape mode per frame, and frames without a mask get their zones too.
+void testScenes()
+{
+    std::string text = file("null");
+    text.replace(text.find("\"version\": 1"), 12, "\"version\": 2");
+    std::string error;
+    expect(!parseProposal(text, error), "version 2 needs to say how a frame is compared");
+    for (std::size_t at = 0; (at = text.find("\"mask\": null", at)) != std::string::npos; ++at) {
+        text.insert(at, "\"shape\": true, ");
+        at += 16;
+    }
+    const auto proposal = parseProposal(text, error);
+    expect(proposal && proposal->byScene, "version 2 is read: " + error);
+    expect(proposal->frames.at(originalHash(kOther)).shape, "shape mode");
+    Snapshot snapshot;
+    snapshot.originals = {kOther, kScore};
+    snapshot.frames.resize(2);
+    for (auto& frame : snapshot.frames) {
+        frame.comparisonMask = CDMDPI_NONE;
+    }
+    expect(matchProposal(*proposal, snapshot).unmasked == std::vector<uint32_t>{0, 1},
+           "the frames without a mask");
+    const auto exact = parseProposal(file("null"), error);
+    expect(matchProposal(*exact, snapshot).unmasked.empty(), "version 1 leaves them alone");
+}
+
+void testKeepsLook()
+{
+    const std::vector<uint16_t> colors{0, 1, 2, 3};
+    Plane<uint16_t> colorized{4, 2, {3, 1, 0, 0, 0, 0, 2, 9}};
+    std::vector<uint8_t> zones(8, 255);
+    const std::vector<uint8_t> all(8, 1);
+    expect(!keepsLook(kScore, colorized, zones, all, colors), "shade 2 has two colors");
+    expect(keepsLook(kScore, colorized, zones, {1, 1, 1, 1, 1, 1, 1, 0}, colors),
+           "outside the area it does not matter");
+    zones[7] = 0;
+    expect(keepsLook(kScore, colorized, zones, all, colors), "nor in a zone there is");
+}
+
 }  // namespace
 
 void runProposalTests()
@@ -108,5 +147,7 @@ void runProposalTests()
     testParse();
     testMatch();
     testColors();
+    testScenes();
+    testKeepsLook();
     std::cout << "proposal tests passed\n";
 }
