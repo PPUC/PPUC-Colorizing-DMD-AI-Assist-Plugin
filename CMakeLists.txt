@@ -38,6 +38,8 @@ add_library(AIAssistPlugin MODULE
     src/PupPack.h
     src/Retheme.cpp
     src/Retheme.h
+    src/SkillCatalog.cpp
+    src/SkillCatalog.h
     src/SkillWindows.cpp
     src/SkillWindows.h
     src/Skills.cpp
@@ -102,7 +104,7 @@ if(BUILD_TESTING)
         tests/ProposalTests.cpp tests/ApplyProposalTests.cpp src/Proposal.cpp
         tests/PupPackTests.cpp src/PupPack.cpp
         tests/PicturesTests.cpp tests/BackgroundsTests.cpp tests/TagsTests.cpp
-        tests/SkillsTests.cpp src/Skills.cpp src/SkillWindows.cpp
+        tests/SkillsTests.cpp src/SkillCatalog.cpp src/Skills.cpp src/SkillWindows.cpp
         tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)
     target_include_directories(aiassist_tests SYSTEM PRIVATE
@@ -111,4 +113,9 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/third-party"
     )
     add_test(NAME aiassist_tests COMMAND aiassist_tests)
+
+    # What the skill store's workflow checks a skill with (it builds this itself).
+    add_executable(skill-check tools/skill-check.cpp src/Skills.cpp)
+    target_include_directories(skill-check PRIVATE src)
+    target_include_directories(skill-check SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third-party")
 endif()

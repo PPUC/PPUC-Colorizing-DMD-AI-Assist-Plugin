@@ -20,6 +20,8 @@ namespace {
 constexpr const char* kFileName = "SKILL.md";
 // Beside SKILL.md while the author has turned the skill off.
 constexpr const char* kOffName = ".off";
+// Holds the version of the skill store the skill was installed from.
+constexpr const char* kStoreName = ".store";
 
 std::string trimmed(const std::string& text)
 {
@@ -266,6 +268,16 @@ fs::path folderFrom(const char* variable)
 
 }  // namespace
 
+bool isSkillName(const std::string& name)
+{
+    try {
+        checkName(name);
+        return true;
+    } catch (const SkillError&) {
+        return false;
+    }
+}
+
 Skill parseSkill(const std::string& given)
 {
     if (given.size() > kMaxSkillBytes) {
@@ -367,6 +379,7 @@ Skill SkillStore::read(const std::string& name) const
     }
     std::error_code error;
     skill.active = !fs::exists(m_folder / name / kOffName, error);
+    std::ifstream(m_folder / name / kStoreName) >> skill.storeVersion;
     return skill;
 }
 
@@ -408,7 +421,7 @@ std::optional<Skill> SkillStore::find(const std::string& name) const
     return std::nullopt;
 }
 
-Skill SkillStore::save(const std::string& text)
+Skill SkillStore::save(const std::string& text, int storeVersion)
 {
     Skill skill = parseSkill(text);
     const std::lock_guard<std::mutex> lock(m_mutex);
@@ -421,7 +434,13 @@ Skill SkillStore::save(const std::string& text)
         throw SkillError("The folder " + pathToUtf8(m_folder / skill.name) +
                          " could not be created.");
     }
+    // The version goes first and comes last: a text never has the version of another.
+    const fs::path version = m_folder / skill.name / kStoreName;
+    fs::remove(version, error);
     writeText(m_folder / skill.name / kFileName, skill.text);
+    if (storeVersion > 0) {
+        writeText(version, std::to_string(storeVersion));
+    }
     return read(skill.name);
 }
 
@@ -451,6 +470,7 @@ void SkillStore::remove(const std::string& name)
         throw SkillError("The skill " + name + " could not be deleted.");
     }
     fs::remove(m_folder / name / kOffName, error);
+    fs::remove(m_folder / name / kStoreName, error);
     // Only an empty folder goes.
     fs::remove(m_folder / name, error);
 }

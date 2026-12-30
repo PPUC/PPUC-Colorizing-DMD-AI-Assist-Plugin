@@ -31,10 +31,14 @@ struct Skill {
     std::string text;
     // Whether the assistant is given it; set by the store.
     bool active = true;
+    // The version of the skill store it was installed from, unchanged since; 0 for any other.
+    int storeVersion = 0;
 };
 
 constexpr std::size_t kMaxSkillBytes = 64 * 1024;
 
+// Whether a skill can have the name.
+[[nodiscard]] bool isSkillName(const std::string& name);
 // Reads a skill's text. Throws SkillError for a text that is no skill, is too long, or has
 // characters that do not show: what the author reads before they accept a skill has to be all
 // the assistant gets.
@@ -58,7 +62,8 @@ public:
     [[nodiscard]] std::vector<Skill> list(std::vector<std::string>* problems = nullptr) const;
     [[nodiscard]] std::optional<Skill> find(const std::string& name) const;
     // Adds the skill of the text or replaces the one of its name, which stays on or off.
-    Skill save(const std::string& text);
+    // storeVersion: its version in the skill store, when it comes from there.
+    Skill save(const std::string& text, int storeVersion = 0);
     void setActive(const std::string& name, bool active);
     // Removes the skill. Other files the author put into its folder stay.
     void remove(const std::string& name);

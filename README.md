@@ -72,7 +72,7 @@ This is your decision for your colorization, not a condition of the plugin's own
   version 19). The editor's frame filter lists the frames of a tag.
 - Skills: how you work, written down for the assistant, and passed on to other authors as a file
   (`list_skills`, `get_skill`, `save_skill`; see "Skills" below; saving, importing and exporting
-  need editor API version 20).
+  need editor API version 20, the skill store version 21).
 
 ## Build
 
@@ -139,6 +139,13 @@ colorize score screens. Skills belong to you, not to a project.
 - **Import one:** `Import...` shows the whole text of the file. A skill tells your assistant what to
   do, so read it and import it only if you trust who wrote it. A text with characters that do not
   show is refused, as it could say more than you see.
+- **Skill store:** `Store...` lists the skills other authors share, with author, description, the
+  GitHub account that published it and whether you have it or an older version. `Install...` shows
+  the whole text first. `Publish...` in the skills window sends one of yours to the review group;
+  it is in the store once one of them approves it, under your GitHub name. `Withdraw...` takes
+  yours out again. The store is a private GitHub repository for invited authors
+  (`PPUC/colorizing-skills`). The editor asks you once whether AI Assist may use it with your
+  GitHub account, and signs you in if you are not; the plugin does not get your access token.
 
 A skill does not replace your agreement to changes, nor the license a project needs. The files are
 `<name>/SKILL.md`, the format of Claude's skills, in the folder `skills` of the editor's user data

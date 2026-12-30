@@ -165,6 +165,67 @@ void close(uint32_t result)
     g_closing->closed(g_closing->userData, result);
     g_closing.reset();
 }
+void press(const std::string& button)
+{
+    for (std::size_t index = 0; g_form && index < g_form->buttons.size(); ++index) {
+        if (g_form->buttons[index] == button) {
+            close(CDMDPI_FORM_BUTTON + static_cast<uint32_t>(index));
+            return;
+        }
+    }
+    expect(false, "a button " + button);
+}
+
+// What the plugin asked GitHub, answered by the test.
+struct GitHubRequest {
+    std::string repository;
+    std::string what;
+    std::string body;
+    cdmdpi_github_callback done = nullptr;
+    void* userData = nullptr;
+};
+std::vector<GitHubRequest> g_requests;
+int MSGPIAPI readGitHubFile(uint32_t, const char* repository, const char* path,
+                            cdmdpi_github_callback done, void* userData)
+{
+    g_requests.push_back({repository, path, {}, done, userData});
+    return 1;
+}
+int MSGPIAPI openGitHubIssue(uint32_t, const char* repository, const char* title,
+                             const char* body, cdmdpi_github_callback done, void* userData)
+{
+    g_requests.push_back({repository, title, body, done, userData});
+    return 1;
+}
+void answer(uint32_t result, const std::string& data = {})
+{
+    expect(g_requests.size() == 1, "one request");
+    const GitHubRequest request = g_requests.front();
+    g_requests.clear();
+    g_message.clear();
+    request.done(request.userData, result, data.c_str(), static_cast<uint32_t>(data.size()));
+}
+std::string indexOf(const std::string& name, int version)
+{
+    return json{{"format", 1},
+                {"skills",
+                 json::array({{{"name", name},
+                               {"description", "What <b>it</b> does"},
+                               {"author", "Ann"},
+                               {"publisher", "ann-hub"},
+                               {"license", "CC0"},
+                               {"version", version},
+                               {"updated", "2026-12-30"}},
+                              {{"name", "../up"},
+                               {"description", ""},
+                               {"author", ""},
+                               {"publisher", ""},
+                               {"license", ""},
+                               {"version", 1}},
+                              {{"name", "half"}}})}}
+        .dump();
+}
+
 bool shows(const std::string& title)
 {
     return g_form && g_form->title == title;
@@ -286,7 +347,7 @@ void testStore(const fs::path& folder)
 void testWindows(const fs::path& folder)
 {
     ColorizingDMDEditorAPI api{};
-    api.version = 20;
+    api.version = 21;
     api.GetProjectInfo = &projectInfo;
     api.GetCurrentFrame = &noFrame;
     api.GetSelectedFrames = &noFrames;
@@ -297,6 +358,8 @@ void testWindows(const fs::path& folder)
     api.SetFormField = &setFormField;
     api.ShowMessage = &showMessage;
     api.ShowStatus = &showStatus;
+    api.ReadGitHubFile = &readGitHubFile;
+    api.OpenGitHubIssue = &openGitHubIssue;
     SkillStore store(folder / "windows");
     SkillWindows windows(&api, 1, store);
     useSkills(&store, &windows);
@@ -371,14 +434,14 @@ void testWindows(const fs::path& folder)
     const fs::path file = folder / "import.md";
     write(file, skillNamed("ball", "<i>Ball</i>"));
     windows.showList();
-    close(CDMDPI_FORM_BUTTON);
+    press("Import...");
     expect(shows("Import Skill") && g_form->consent, "with consent");
     enter("skillImport", pathToUtf8(folder / "nothing.md"));
     expect(has(g_form->labels["skillAbout"], "There is no file"), "no such file");
     close(CDMDPI_FORM_ACCEPTED);
     expect(has(g_message, "Nothing was imported") && shows("Skills") && store.list().size() == 1,
            "nothing to import");
-    close(CDMDPI_FORM_BUTTON);
+    press("Import...");
     expect(g_form->values["skillImport"].empty(), "not the file of the last time");
     enter("skillImport", pathToUtf8(file));
     expect(g_form->values["skillText"] == skillNamed("ball", "<i>Ball</i>") &&
@@ -389,7 +452,7 @@ void testWindows(const fs::path& folder)
     expect(store.find("ball")->instructions == "<i>Ball</i>" && shows("Skills") &&
                g_form->values["skill"] == "ball",
            "saved as shown, and selected in the list");
-    close(CDMDPI_FORM_BUTTON);
+    press("Import...");
     enter("skillImport", pathToUtf8(file));
     expect(has(g_form->labels["skillAbout"], "replaces your skill"), "a known one replaces it");
     close(CDMDPI_FORM_CANCELLED);
@@ -397,7 +460,7 @@ void testWindows(const fs::path& folder)
 
     // Export, with what the author takes out for the others.
     enter("skill", "ball");
-    close(CDMDPI_FORM_BUTTON + 1);
+    press("Export...");
     expect(shows("Export Skill"), "the export");
     const std::string target = pathToUtf8(folder / "out.skill.md");
     enter("skillExport", target);
@@ -422,12 +485,12 @@ void testWindows(const fs::path& folder)
 
     windows.showList();
     enter("skill", "ball");
-    close(CDMDPI_FORM_BUTTON + 2);
+    press("Delete...");
     expect(shows("Delete Skill"), "asked before deleting");
     close(CDMDPI_FORM_CANCELLED);
     expect(store.find("ball").has_value() && shows("Skills"), "kept");
     enter("skill", "ball");
-    close(CDMDPI_FORM_BUTTON + 2);
+    press("Delete...");
     close(CDMDPI_FORM_ACCEPTED);
     expect(!store.find("ball") && store.find("score-screens"), "deleted, that one only");
     close(CDMDPI_FORM_CANCELLED);
@@ -437,6 +500,140 @@ void testWindows(const fs::path& folder)
                !call("list_skills").value("isError", false),
            "an older editor");
     useSkills(nullptr, nullptr);
+}
+
+void testSkillStore(const fs::path& folder)
+{
+    ColorizingDMDEditorAPI api{};
+    api.version = 21;
+    api.ShowLiveForm = &showLiveForm;
+    api.GetFormValue = &formValue;
+    api.SetFormField = &setFormField;
+    api.ShowMessage = &showMessage;
+    api.ShowStatus = &showStatus;
+    api.ReadGitHubFile = &readGitHubFile;
+    api.OpenGitHubIssue = &openGitHubIssue;
+    SkillStore store(folder / "store");
+    SkillWindows windows(&api, 1, store);
+    g_settings.clear();
+
+    // Not invited, not allowed, offline.
+    const auto openStore = [&]() {
+        windows.showList();
+        press("Store...");
+        expect(!g_form && g_requests.size() == 1 && g_requests[0].what == "skills/index.json" &&
+                   g_requests[0].repository == "PPUC/colorizing-skills",
+               "the index is asked for");
+    };
+    openStore();
+    windows.showList();
+    press("Store...");
+    expect(has(g_message, "not answered") && g_requests.size() == 1, "one request at a time");
+    answer(CDMDPI_GITHUB_NOT_FOUND);
+    expect(has(g_message, "invited authors") && !g_form, "not invited");
+    openStore();
+    answer(CDMDPI_GITHUB_DECLINED);
+    expect(has(g_message, "signed in"), "not signed in");
+    openStore();
+    answer(CDMDPI_GITHUB_FAILED, "no network");
+    expect(has(g_message, "no network"), "why it failed");
+    openStore();
+    answer(CDMDPI_GITHUB_OK, "<html>");
+    expect(has(g_message, "could not be read"), "no index");
+    openStore();
+    answer(CDMDPI_GITHUB_OK, R"({"format":2,"skills":[]})");
+    expect(has(g_message, "newer version of AI Assist"), "a later format");
+    openStore();
+    answer(CDMDPI_GITHUB_OK, R"({"format":1,"skills":[]})");
+    expect(shows("Skill Store") && !g_form->values.count("storeSkill"), "an empty store");
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(shows("Skills"), "and back to the author's skills");
+    close(CDMDPI_FORM_CANCELLED);
+
+    // Installing: the text is shown first.
+    openStore();
+    answer(CDMDPI_GITHUB_OK, indexOf("ball", 2));
+    expect(shows("Skill Store") && g_form->values["storeSkill"] == "ball" &&
+               has(g_form->labels["storeAbout"], "ann-hub (GitHub)") &&
+               has(g_form->labels["storeAbout"], "Not installed") &&
+               g_form->labels["storeAbout"].find('<') == std::string::npos,
+           "what the store has, without the names no skill can have");
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(g_requests[0].what == "skills/ball/SKILL.md" && store.list().empty(),
+           "its text is asked for");
+    answer(CDMDPI_GITHUB_OK, skillNamed("other"));
+    expect(has(g_message, "another skill") && !g_form, "not another skill's");
+    openStore();
+    answer(CDMDPI_GITHUB_OK, indexOf("ball", 2));
+    close(CDMDPI_FORM_ACCEPTED);
+    answer(CDMDPI_GITHUB_OK, skillNamed("ball"));
+    expect(shows("Install Skill") && g_form->consent &&
+               g_form->values["skillText"] == skillNamed("ball") && store.list().empty(),
+           "all of it is shown, with consent");
+    close(CDMDPI_FORM_CANCELLED);
+    expect(store.list().empty() && shows("Skill Store"), "not installed without Install");
+    close(CDMDPI_FORM_ACCEPTED);
+    answer(CDMDPI_GITHUB_OK, skillNamed("ball"));
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(store.find("ball")->storeVersion == 2 && shows("Skills"), "installed, with version");
+    close(CDMDPI_FORM_CANCELLED);
+    const auto state = [&](int version) {
+        openStore();
+        answer(CDMDPI_GITHUB_OK, indexOf("ball", version));
+        const std::string label = g_form->labels["storeAbout"];
+        close(CDMDPI_FORM_CANCELLED);
+        close(CDMDPI_FORM_CANCELLED);
+        return label;
+    };
+    expect(has(state(2), "\n\nInstalled.") && has(state(3), "You have version 2"), "a new version");
+    store.save(skillNamed("ball", "Mine."));
+    expect(store.find("ball")->storeVersion == 0 && has(state(3), "your own or was changed"),
+           "a changed one is the author's own");
+
+    // Publishing.
+    const std::string ticks = "Use\n`````\ncode\n`````";
+    windows.showList();
+    press("Publish...");
+    expect(shows("Publish Skill") && g_form->consent, "with consent");
+    enter("skillText", "---\nname: ball\ndescription: d\n---\nBall");
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(has(g_message, "Name the author") && shows("Publish Skill") && g_requests.empty() &&
+               has(g_form->values["skillText"], "description: d"),
+           "without an author it is not sent");
+    enter("skillText", skillNamed("ball", ticks));
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(g_requests[0].what == "Publish skill: ball" &&
+               has(g_requests[0].body, "\n``````markdown\n" + skillNamed("ball", ticks) +
+                                           "``````\n"),
+           "sent in a fence the text cannot end");
+    answer(CDMDPI_GITHUB_FAILED, "no network");
+    expect(shows("Publish Skill") && g_form->values["skillText"] == skillNamed("ball", ticks) &&
+               store.find("ball")->instructions == "Mine.",
+           "not sent: the text is still there");
+    close(CDMDPI_FORM_ACCEPTED);
+    answer(CDMDPI_GITHUB_OK, "https://github.com/x/1");
+    expect(has(g_message, "review group") && has(g_message, "https://github.com/x/1") && !g_form,
+           "sent");
+    windows.showList();
+    press("Publish...");
+    close(CDMDPI_FORM_CANCELLED);
+    expect(g_requests.empty() && shows("Skills"), "not without Publish");
+    close(CDMDPI_FORM_CANCELLED);
+
+    openStore();
+    answer(CDMDPI_GITHUB_OK, indexOf("ball", 2));
+    press("Withdraw...");
+    expect(shows("Withdraw Skill") && g_requests.empty(), "asked first");
+    close(CDMDPI_FORM_ACCEPTED);
+    expect(g_requests[0].what == "Withdraw skill: ball", "the request");
+    answer(CDMDPI_GITHUB_OK, "https://github.com/x/2");
+    store.remove("ball");
+    expect(!fs::exists(store.folder() / "ball"), "nothing of an installed skill is left");
+
+    api.version = 20;
+    windows.showList();
+    expect(g_form->buttons == std::vector<std::string>{"Import..."}, "an editor without GitHub");
+    close(CDMDPI_FORM_CANCELLED);
 }
 
 }  // namespace
@@ -449,6 +646,7 @@ void runSkillsTests()
     testTexts();
     testStore(folder);
     testWindows(folder);
+    testSkillStore(folder);
     fs::remove_all(folder);
     std::cout << "skills tests passed\n";
 }
