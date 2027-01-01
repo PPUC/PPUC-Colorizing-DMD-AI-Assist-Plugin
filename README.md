@@ -70,6 +70,13 @@ This is your decision for your colorization, not a condition of the plugin's own
   example ("colorize the frames tagged Multiball like those tagged Multiball done"), and tags
   frames itself, for example `review required` (the change `change_tags`; needs editor API
   version 19). The editor's frame filter lists the frames of a tag.
+- Checking a dump: `check_dump` has the editor feed a recording of the game to libserum and lists
+  the frames it does not identify or whose picture does not follow the ROM, with the ROM's frame,
+  what the player sees and, when it was recorded, what the machine showed. With a tag such as
+  `review required` it works on the frames you tagged. Frames of the dump can be fed to libserum
+  to try a fix (`{"dump_frame": n}`, `{"dump_from": n, "dump_to": m}`) and added to the project
+  (needs editor API version 22). It does not find wrong colors or zones a few pixels too narrow:
+  look yourself as well.
 - Skills: how you work, written down for the assistant, and passed on to other authors as a file
   (`list_skills`, `get_skill`, `save_skill`; see "Skills" below; saving, importing and exporting
   need editor API version 20, the skill store version 21).
@@ -118,7 +125,7 @@ mask, dynamic zones; enlarged with a pixel grid), `get_selection`, `show_frames`
 `retheme_preview` and `retheme_apply`, and for identification `comparison_masks`,
 `find_identification_conflicts`, `get_frame_text`, `identify_original`, `run_runtime`,
 `try_identification_changes` and `apply_identification_changes` (which also take the HD,
-frame and section changes), and `hd_survey`.
+frame and section changes), `check_dump`, and `hd_survey`.
 
 ### Skills
 

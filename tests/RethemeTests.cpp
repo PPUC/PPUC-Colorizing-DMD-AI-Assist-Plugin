@@ -229,6 +229,7 @@ void runTermsTests();
 void runPicturesTests();
 void runBackgroundsTests();
 void runTagsTests();
+void runDumpTests();
 void runSkillsTests();
 
 int main()
@@ -248,6 +249,7 @@ int main()
     runPicturesTests();
     runBackgroundsTests();
     runTagsTests();
+    runDumpTests();
     runSkillsTests();
     return 0;
 }

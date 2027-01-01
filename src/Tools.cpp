@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <regex>
@@ -3995,7 +3996,8 @@ json changesSchema()
          "shadows (editor API 7) of every set of the frame like, in place of the frame's. "
          "op add_frame (editor API 6): "
          "a frame of a dump that the project lacks (never one you made or took from a PUP pack), "
-         "original (a sequence item: the dump's rows), made like the frame like: its pictures "
+         "original (a sequence item: {\"dump_frame\": n} or the dump's rows), made like the "
+         "frame like: its pictures "
          "and settings (dynamic zones, colors, background, comparison mask); appended (before "
          "the signing notice when that is the last frame), and later changes can name it by the "
          "index it got. op move_frames (editor API 6): frames, as one block "
@@ -4148,13 +4150,471 @@ json changesSchema()
           {"required", {"op"}}}}};
 }
 
+// ---- A dump checked by the editor (editor API version 22) ----------------------------------
+
+// What the editor found in a dump, and the frames of it a tool needs.
+struct CheckedDump {
+    ColorizingDMDDumpInfo info{};
+    struct Finding {
+        ColorizingDMDDumpFinding data{};
+        std::vector<uint32_t> positions;
+    };
+    std::vector<Finding> findings;
+    std::vector<ColorizingDMDDumpFrame> frames;
+};
+
+std::optional<CheckedDump> readCheckedDump(const Editor& editor)
+{
+    std::optional<CheckedDump> dump;
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        CheckedDump read;
+        const uint32_t endpoint = editor.endpoint();
+        if (api->version < 22 || !api->GetDumpInfo(endpoint, &read.info)) {
+            return;
+        }
+        for (uint32_t index = 0; index < read.info.findingCount; ++index) {
+            CheckedDump::Finding finding;
+            if (!api->GetDumpFinding(endpoint, index, &finding.data)) {
+                return;
+            }
+            finding.positions.resize(finding.data.positionCount);
+            api->GetDumpFindingPositions(endpoint, index, finding.positions.data(),
+                                         finding.data.positionCount);
+            read.findings.push_back(std::move(finding));
+        }
+        read.frames.resize(read.info.frameCount);
+        for (uint32_t position = 0; position < read.info.frameCount; ++position) {
+            api->GetDumpFrame(endpoint, position, &read.frames[position]);
+        }
+        dump = std::move(read);
+    });
+    return dump;
+}
+
+std::vector<Plane<uint8_t>> dumpOriginals(const Editor& editor,
+                                          const std::vector<uint32_t>& positions)
+{
+    std::vector<Plane<uint8_t>> planes(positions.size());
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        for (std::size_t index = 0; index < positions.size(); ++index) {
+            Plane<uint8_t>& plane = planes[index];
+            plane.pixels.resize(api->GetDumpOriginal(editor.endpoint(), positions[index], nullptr,
+                                                     0, &plane.width, &plane.height));
+            api->GetDumpOriginal(editor.endpoint(), positions[index], plane.pixels.data(),
+                                 static_cast<uint32_t>(plane.pixels.size()), nullptr, nullptr);
+        }
+    });
+    return planes;
+}
+
+// What the machine showed at the dump frames, empty where the recording does not tell.
+std::vector<Plane<uint16_t>> dumpPlayed(const Editor& editor,
+                                        const std::vector<uint32_t>& positions)
+{
+    std::vector<Plane<uint16_t>> planes(positions.size());
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        for (std::size_t index = 0; index < positions.size(); ++index) {
+            Plane<uint16_t>& plane = planes[index];
+            plane.pixels.resize(api->GetDumpPlayed(editor.endpoint(), positions[index], nullptr, 0,
+                                                   &plane.width, &plane.height));
+            api->GetDumpPlayed(editor.endpoint(), positions[index], plane.pixels.data(),
+                               static_cast<uint32_t>(plane.pixels.size()), nullptr, nullptr);
+        }
+    });
+    return planes;
+}
+
+// A dump frame as the rows of an original, which every tool that takes an original takes.
+json dumpRows(const Editor& editor, uint32_t position)
+{
+    if (editor.apiVersion() < 22) {
+        throw ToolError("Frames of a dump need editor API version 22; this editor has " +
+                        std::to_string(editor.apiVersion()) + ".");
+    }
+    uint32_t count = 0;
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        ColorizingDMDDumpInfo info{};
+        count = api->GetDumpInfo(editor.endpoint(), &info) ? info.frameCount : 0;
+    });
+    if (count == 0) {
+        throw ToolError("No dump was checked yet. Run check_dump with the dump's path first.");
+    }
+    if (position >= count) {
+        throw ToolError("Dump frame " + std::to_string(position) +
+                        " does not exist; the dump has " + std::to_string(count) + " (0 .. " + std::to_string(count - 1) + ").");
+    }
+    json rows = json::array();
+    std::istringstream text(originalText(dumpOriginals(editor, {position}).front(), false));
+    std::string row;
+    while (std::getline(text, row)) {
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+uint32_t dumpPosition(const json& value)
+{
+    if (!value.is_number_integer() || value.get<long long>() < 0 ||
+        value.get<long long>() > 0x7fffffff) {
+        throw ToolError("A dump frame is a number from 0 on, as check_dump gives them.");
+    }
+    return value.get<uint32_t>();
+}
+
+json dumpFrameText(const Editor& editor, const json& arguments)
+{
+    const uint32_t position = dumpPosition(arguments["dump_frame"]);
+    const json rows = dumpRows(editor, position);
+    std::string text = "Dump frame " + std::to_string(position) +
+                       ", one character per pixel: the shade (0-9, then a-z, A-Z).\n";
+    for (const json& row : rows) {
+        text += row.get<std::string>() + "\n";
+    }
+    return json{{"content", json::array({textContent(text)})}};
+}
+
+// {"dump_frame": n} as {"rows": [...]}, the rest of the item kept.
+json withRows(const Editor& editor, json item)
+{
+    if (item.is_object() && item.contains("dump_frame")) {
+        const uint32_t position = dumpPosition(item["dump_frame"]);
+        item.erase("dump_frame");
+        item["rows"] = dumpRows(editor, position);
+        if (!item.contains("label")) {
+            item["label"] = "dump frame " + std::to_string(position);
+        }
+    }
+    return item;
+}
+
+// The arguments with every frame of the checked dump they name put in as an original: in
+// "sequence" also runs of them ({"dump_from", "dump_to"}), and the originals of add_frame.
+json withDumpFrames(const Editor& editor, json arguments)
+{
+    if (arguments.contains("sequence") && arguments["sequence"].is_array()) {
+        json sequence = json::array();
+        for (const json& item : arguments["sequence"]) {
+            if (!item.is_object() || !item.contains("dump_from")) {
+                sequence.push_back(withRows(editor, item));
+                continue;
+            }
+            const uint32_t from = dumpPosition(item["dump_from"]);
+            const uint32_t to = dumpPosition(item.at("dump_to"));
+            if (to < from || to - from >= 500) {
+                throw ToolError("dump_from to dump_to names 1 to 500 frames, in the dump's order.");
+            }
+            for (uint32_t position = from; position <= to; ++position) {
+                sequence.push_back(withRows(editor, {{"dump_frame", position}}));
+            }
+        }
+        arguments["sequence"] = std::move(sequence);
+    }
+    if (arguments.contains("changes") && arguments["changes"].is_array()) {
+        for (json& change : arguments["changes"]) {
+            if (change.is_object() && change.contains("original")) {
+                change["original"] = withRows(editor, change["original"]);
+            }
+        }
+    }
+    return arguments;
+}
+
+// A dump's file as it was when the editor checked it, to check it again only when it or the
+// project changed.
+struct DumpFileState {
+    std::string path;
+    std::filesystem::file_time_type time;
+    bool operator==(const DumpFileState&) const = default;
+};
+std::mutex g_dumpMutex;
+std::optional<DumpFileState> g_checkedFile;
+
+CheckedDump requireCheckedDump(const Editor& editor, const json& arguments)
+{
+    const ColorizingDMDProjectInfo project = requireProject(editor);
+    if (editor.apiVersion() < 22) {
+        throw ToolError("Checking a dump needs editor API version 22; this editor has " +
+                        std::to_string(editor.apiVersion()) + ". Update the editor.");
+    }
+    // One check at a time, as the editor allows.
+    const std::lock_guard<std::mutex> lock(g_dumpMutex);
+    DumpFileState file;
+    file.path = arguments.value("path", g_checkedFile ? g_checkedFile->path : std::string());
+    if (file.path.empty()) {
+        throw ToolError("'path' (the dump's file) is required. Ask the author for it.");
+    }
+    std::error_code ignored;
+    file.time = std::filesystem::last_write_time(
+        std::filesystem::path(std::u8string(file.path.begin(), file.path.end())), ignored);
+    std::optional<CheckedDump> dump = readCheckedDump(editor);
+    if (!dump || g_checkedFile != file || dump->info.revision != project.revision) {
+        const std::optional<Editor::DumpAnswer> answer = editor.checkDump(file.path);
+        if (!answer) {
+            throw ToolError("The editor could not begin the check: it is busy. Try again.");
+        }
+        if (answer->result == CDMDPI_DUMP_CANCELLED) {
+            throw ToolError("The author cancelled the check. Ask before you try again.");
+        }
+        if (answer->result != CDMDPI_DUMP_OK) {
+            throw ToolError("The dump could not be checked: " + answer->error);
+        }
+        g_checkedFile = file;
+        dump = readCheckedDump(editor);
+    }
+    if (!dump) {
+        throw ToolError("The editor has no checked dump.");
+    }
+    return *dump;
+}
+
+std::string findingText(uint32_t kind)
+{
+    switch (kind) {
+        case CDMDPI_FINDING_NOT_IDENTIFIED:
+            return "not identified";
+        case CDMDPI_FINDING_CONTENT_MISSING:
+            return "does not follow the ROM";
+        case CDMDPI_FINDING_PLAYED_DIFFERS:
+            return "hint: machine showed another picture";
+        default:
+            return "hint: no HD";
+    }
+}
+
+std::string positionsText(const std::vector<uint32_t>& positions, std::size_t limit)
+{
+    std::string text;
+    for (std::size_t index = 0; index < positions.size() && index < limit; ++index) {
+        text += (index ? ", " : "") + std::to_string(positions[index]);
+    }
+    return positions.size() > limit
+               ? text + " and " + std::to_string(positions.size() - limit) + " more"
+               : text;
+}
+
+// Scaled to the cell by repeating pixels.
+void drawInto(Picture& page, const Picture& picture, int left, int top, int width, int height)
+{
+    for (int y = 0; y < height && picture.width > 0; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y * picture.height / height) *
+                                       static_cast<std::size_t>(picture.width) +
+                                   static_cast<std::size_t>(x * picture.width / width)) *
+                                  3;
+            page.set(left + x, top + y, picture.rgb[i], picture.rgb[i + 1], picture.rgb[i + 2]);
+        }
+    }
+}
+
+json checkDumpTool(const Editor& editor, const json& arguments)
+{
+    const CheckedDump dump = requireCheckedDump(editor, arguments);
+    const Snapshot snapshot = requireSnapshot(editor, false);
+    if (snapshot.project.revision != dump.info.revision) {
+        throw ToolError("The project was changed during the check. Call the tool again.");
+    }
+    const uint32_t frameCount = snapshot.project.frameCount;
+
+    // The project frames asked for; none: all.
+    std::optional<std::set<uint32_t>> wanted;
+    if (arguments.contains("tag")) {
+        const std::vector<uint32_t> tagged =
+            taggedFrames(editor, frameCount, arguments["tag"].get<std::string>());
+        wanted.emplace(tagged.begin(), tagged.end());
+    }
+    for (const json& frame : arguments.value("frames", json::array())) {
+        if (!wanted) {
+            wanted.emplace();
+        }
+        wanted->insert(frameArgument(frameCount, {{"frame", frame}}));
+    }
+    const bool hints = arguments.value("hints", wanted.has_value());
+
+    // A row of the list: a finding, or a frame asked for that has none.
+    struct Row {
+        std::string what;
+        uint32_t frame = CDMDPI_NONE;
+        uint32_t pixels = 0;
+        uint32_t worst = CDMDPI_NONE;
+        std::vector<uint32_t> positions;
+    };
+    std::vector<Row> rows;
+    std::size_t hiddenHints = 0;
+    std::set<uint32_t> found;
+    for (const CheckedDump::Finding& finding : dump.findings) {
+        if (wanted && !wanted->count(finding.data.frame)) {
+            continue;
+        }
+        if (finding.data.kind >= CDMDPI_FINDING_PLAYED_DIFFERS && !hints) {
+            ++hiddenHints;
+            continue;
+        }
+        found.insert(finding.data.frame);
+        rows.push_back({findingText(finding.data.kind), finding.data.frame, finding.data.pixels,
+                        finding.data.worstPosition, finding.positions});
+    }
+    if (wanted) {
+        for (const uint32_t frame : *wanted) {
+            if (found.count(frame)) {
+                continue;
+            }
+            Row row;
+            row.frame = frame;
+            for (uint32_t position = 0; position < dump.frames.size(); ++position) {
+                if (dump.frames[position].identified == frame) {
+                    row.positions.push_back(position);
+                }
+            }
+            row.what = row.positions.empty() ? "not in this dump" : "nothing found";
+            row.worst = row.positions.empty() ? CDMDPI_NONE : row.positions.front();
+            rows.push_back(std::move(row));
+        }
+    }
+
+    const std::size_t start =
+        static_cast<std::size_t>(std::max(0LL, arguments.value("start", 0LL)));
+    const std::size_t end = std::min(
+        rows.size(),
+        start + static_cast<std::size_t>(std::clamp(arguments.value("count", 12LL), 1LL, 24LL)));
+    std::ostringstream text;
+    text << "Dump of " << dump.info.frameCount << " ROM frames, checked with the project as it is "
+         << "now; frames are numbered from 0, as in the editor's frame tester.\n";
+    if (dump.info.damagedLine) {
+        text << "The dump is damaged from line " << dump.info.damagedLine
+             << " on; only the frames before it were checked.\n";
+    }
+    if (dump.info.hasPlayed) {
+        text << "What the machine showed was recorded too: " << dump.info.playedSame << " of "
+             << dump.info.playedCompared << " frames are as the project colors them now"
+             << (dump.info.playedSame == dump.info.playedCompared
+                     ? ", so it was recorded with this state of the project.\n"
+                     : "; the others show an older state of the project or another version, which "
+                       "is no error by itself.\n");
+    }
+    if (rows.empty()) {
+        text << (wanted ? "Nothing to list." : "No errors found.");
+    } else {
+        text << "row: what | project frame (section, comparison) | its tags | pixels | worst dump "
+             << "frame | all its dump frames\n";
+    }
+    std::vector<std::string> tags(rows.size());
+    editor.read([&](const ColorizingDMDEditorAPI* api) {
+        for (std::size_t index = start; index < end; ++index) {
+            if (rows[index].frame != CDMDPI_NONE) {
+                tags[index] = joined(frameTagsNow(api, rows[index].frame));
+            }
+        }
+    });
+    for (std::size_t index = start; index < end; ++index) {
+        const Row& row = rows[index];
+        text << index << ": " << row.what << " | " << idText(row.frame);
+        if (row.frame != CDMDPI_NONE) {
+            text << " (" << sectionOf(snapshot, row.frame) << ", "
+                 << comparisonText(snapshot, row.frame) << ")";
+        }
+        text << " | " << (tags[index].empty() ? "-" : tags[index]) << " | " << row.pixels << " | "
+             << idText(row.worst) << " | " << positionsText(row.positions, 30) << '\n';
+    }
+    if (end < rows.size()) {
+        text << "(" << rows.size() - end << " more rows from " << end << ")\n";
+    }
+    if (hiddenHints) {
+        text << hiddenHints << " hints not listed (hints: true).\n";
+    }
+    json content = json::array({textContent(text.str())});
+
+    // Each row: the ROM's frame, what the project makes of it now, what the machine showed.
+    std::vector<uint32_t> shown;
+    for (std::size_t index = start; index < end; ++index) {
+        if (rows[index].worst != CDMDPI_NONE) {
+            shown.push_back(static_cast<uint32_t>(index));
+        }
+    }
+    if (!arguments.value("pictures", true) || shown.empty()) {
+        return json{{"content", content}};
+    }
+    std::vector<uint32_t> worst;
+    // libserum searches from the frame it found last: the dump frame before that has one is fed
+    // too. feed: the places in the run whose display is pictured.
+    std::vector<uint32_t> fed;
+    std::vector<std::size_t> feed;
+    for (const uint32_t row : shown) {
+        const uint32_t position = rows[row].worst;
+        for (uint32_t before = position; before-- > 0;) {
+            if (dump.frames[before].identified != CDMDPI_NONE) {
+                fed.push_back(before);
+                break;
+            }
+        }
+        worst.push_back(position);
+        feed.push_back(fed.size());
+        fed.push_back(position);
+    }
+    const std::vector<Plane<uint8_t>> originals = dumpOriginals(editor, worst);
+    const std::vector<Plane<uint16_t>> played = dumpPlayed(editor, worst);
+    std::vector<uint8_t> input;
+    for (const Plane<uint8_t>& original : dumpOriginals(editor, fed)) {
+        input.insert(input.end(), original.pixels.begin(), original.pixels.end());
+    }
+    // On the plane the machine has, so that the two can be compared.
+    const bool hd = snapshot.project.hdWidth > 0 &&
+                    std::any_of(played.begin(), played.end(), [&](const Plane<uint16_t>& picture) {
+                        return picture.width == snapshot.project.hdWidth &&
+                               picture.height == snapshot.project.hdHeight;
+                    });
+    const std::optional<RuntimeRun> run =
+        editor.runOriginals(input, static_cast<uint32_t>(fed.size()), true, hd);
+    if (!run || run->pictures.empty()) {
+        throw ToolError("The editor could not run libserum on the project.");
+    }
+    constexpr int kGap = 4;
+    const int width = static_cast<int>(run->width) * (hd ? 1 : 2);
+    const int height = static_cast<int>(run->height) * (hd ? 1 : 2);
+    const int columns = dump.info.hasPlayed ? 3 : 2;
+    Picture page(columns * (width + kGap) + kGap,
+                 static_cast<int>(shown.size()) * (height + kGap) + kGap);
+    for (int y = 0; y < page.height; ++y) {
+        for (int x = 0; x < page.width; ++x) {
+            page.set(x, y, 0, 40, 110);
+        }
+    }
+    std::string caption = "Left to right: the ROM's frame in gray, what the player sees now";
+    caption += dump.info.hasPlayed ? ", what the machine showed when it was recorded (blue: not "
+                                     "recorded). Rows:"
+                                   : ". Rows:";
+    const std::size_t pixels = static_cast<std::size_t>(run->width) * run->height;
+    for (std::size_t index = 0; index < shown.size(); ++index) {
+        const int top = kGap + static_cast<int>(index) * (height + kGap);
+        drawInto(page, originalPicture(originals[index], snapshot.project.colorCount), kGap, top,
+                 width, height);
+        Plane<uint16_t> now;
+        now.width = run->width;
+        now.height = run->height;
+        const auto first =
+            run->pictures.begin() + static_cast<std::ptrdiff_t>(feed[index] * pixels);
+        now.pixels.assign(first, first + static_cast<std::ptrdiff_t>(pixels));
+        drawInto(page, colorizedPicture(now), 2 * kGap + width, top, width, height);
+        if (!played[index].empty()) {
+            drawInto(page, colorizedPicture(played[index]), 3 * kGap + 2 * width, top, width,
+                     height);
+        }
+        caption += " " + std::to_string(shown[index]) + " (dump frame " +
+                   std::to_string(worst[index]) + ")";
+    }
+    content.push_back(textContent(caption + "."));
+    content.push_back(imageContent(page));
+    return json{{"content", content}};
+}
+
 json sequenceSchema()
 {
     return json{
         {"type", "array"},
         {"description",
          "The ROM frames fed to libserum, in order: a project frame's index, {\"frame\": n}, or "
-         "{\"rows\": [...]} (an original in the get_frame_text format); objects may have "
+         "{\"rows\": [...]} (an original in the get_frame_text format), or of the dump that "
+         "check_dump checked last {\"dump_frame\": n} or {\"dump_from\": n, \"dump_to\": m} (the "
+         "frames as the game played them, editor API 22); objects may have "
          "patches ([{\"x\", \"y\", \"rows\"}]: shades written over it, '?' keeps a pixel), "
          "repeat (1-100) and label. Make frames the ROM shows that the project lacks (a score "
          "with other digits) by patching a project frame with glyphs read with get_frame_text."},
@@ -4326,11 +4786,12 @@ json toolList()
         {{"name", "get_frame_text"},
          {"description",
           "A frame's original as text, a character per pixel, with its comparison mask: exact "
-          "pixels to reason about, and rows to edit for identify_original."},
+          "pixels to reason about, and rows to edit for identify_original. With dump_frame a "
+          "ROM frame of the dump check_dump checked last."},
          {"inputSchema",
           schema({{"frame", {{"type", "integer"}}},
-                  {"with_mask", {{"type", "boolean"}, {"description", "Default true"}}}},
-                 json::array({"frame"}))}},
+                  {"dump_frame", {{"type", "integer"}}},
+                  {"with_mask", {{"type", "boolean"}, {"description", "Default true"}}}})}},
         {{"name", "identify_original"},
          {"description",
           "Which project frames an original matches, as the runtime identifies: a frame of the "
@@ -4338,6 +4799,9 @@ json toolList()
           "get_frame_text format (for example a project frame with the score changed)."},
          {"inputSchema",
           schema({{"frame", {{"type", "integer"}, {"description", "A project frame's original"}}},
+                  {"dump_frame",
+                   {{"type", "integer"},
+                    {"description", "A frame of the dump check_dump checked last"}}},
                   {"rows",
                    {{"type", "array"},
                     {"items", {{"type", "string"}}},
@@ -4376,6 +4840,32 @@ json toolList()
                   {"name",
                    {{"type", "string"}, {"description", "The undo step's name"}}}},
                  json::array({"changes"}))}},
+        {{"name", "check_dump"},
+         {"description",
+          "Looks for colorization errors in a dump of the game (editor API 22): frames libserum "
+          "does not identify, and project frames whose picture does not follow the ROM (pixels "
+          "the ROM switched stay as in the project frame, as an old text in place of the "
+          "ROM's), each with the dump frames that show it and pictures: the ROM's frame, what "
+          "the player sees now and, when it was recorded, what the machine showed. With tag or "
+          "frames only those project frames, also the ones without a finding: for errors the "
+          "author saw and tagged. It does not find wrong colors or zones a few pixels too "
+          "narrow. Changes nothing."},
+         {"inputSchema",
+          schema({{"path",
+                   {{"type", "string"},
+                    {"description",
+                     "The dump's file (.txt, .gz, .zip), from the author; default the one checked "
+                     "last. The colored dump beside it or in the zip is used too"}}},
+                  {"tag", {{"type", "string"}}},
+                  {"frames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+                  {"hints",
+                   {{"type", "boolean"},
+                    {"description",
+                     "Also frames the machine showed otherwise than the project does now, and "
+                     "frames without HD; default only with tag or frames"}}},
+                  {"pictures", {{"type", "boolean"}, {"description", "Default true"}}},
+                  {"start", {{"type", "integer"}, {"description", "First row, default 0"}}},
+                  {"count", {{"type", "integer"}, {"description", "Rows, default 12, to 24"}}}})}},
         {{"name", "get_selection"},
          {"description", "The frame the author looks at and the frames selected in the editor."},
          {"inputSchema", schema(json::object())}},
@@ -4698,19 +5188,25 @@ json callTool(const Editor& editor, const std::string& name, const json& argumen
             return identificationConflicts(editor, arguments);
         }
         if (name == "get_frame_text") {
+            if (arguments.contains("dump_frame")) {
+                return dumpFrameText(editor, arguments);
+            }
             return frameText(editor, arguments);
         }
         if (name == "identify_original") {
-            return identifyOriginal(editor, arguments);
+            return identifyOriginal(editor, withRows(editor, arguments));
         }
         if (name == "run_runtime") {
-            return runRuntime(editor, arguments);
+            return runRuntime(editor, withDumpFrames(editor, arguments));
         }
         if (name == "try_identification_changes") {
-            return tryIdentificationChanges(editor, arguments);
+            return tryIdentificationChanges(editor, withDumpFrames(editor, arguments));
         }
         if (name == "apply_identification_changes") {
-            return applyIdentificationChanges(editor, arguments);
+            return applyIdentificationChanges(editor, withDumpFrames(editor, arguments));
+        }
+        if (name == "check_dump") {
+            return checkDumpTool(editor, arguments);
         }
         if (name == "get_selection") {
             return selection(editor);
@@ -4840,6 +5336,19 @@ std::string serverInstructions()
            "with try_identification_changes on sequences as a game plays them (what comes "
            "before matters), show the author the result and apply it with "
            "apply_identification_changes only when the author agrees.\n\n"
+           "Checking a dump (editor API 22): check_dump feeds a recording of the game to "
+           "libserum and lists the errors; ask the author for the file. Authors also look "
+           "themselves and tag what they see (review required): pass that tag. For each frame "
+           "compare the ROM's picture with what the player sees and find the cause: varying "
+           "content needs dynamic zones (wider ones, or one where there is none), a frame "
+           "caught by another's mask needs a better mask or a frame of its own, and a picture "
+           "the project lacks is added from the dump (add_frame with original {\"dump_frame\": "
+           "n}), unless it is a passing one the author leaves out. What the machine showed is "
+           "an older state of the project: a difference is no error by itself. Try a fix on the "
+           "dump itself (try_identification_changes with a sequence of dump_from and dump_to "
+           "around the frame), show the author the list of causes and fixes, and apply it only "
+           "when they agree. Run check_dump again afterwards: the errors are gone and no new "
+           "ones came. Remove the tag from what is done only when the author asks for it.\n\n"
            "Tidying up (editor API 8): hd_survey lists frames and sprites without HD; the "
            "changes create_hd and create_sprite_hd make it (scale2x keeps the colors), "
            "delete_frames removes frames, set_section and delete_section organize the frame "

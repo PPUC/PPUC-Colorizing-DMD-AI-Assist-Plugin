@@ -27,7 +27,7 @@ env:
   # The editor API (plugin-api/ColorizingDMDPlugin.h, version 21) of the editor's sources,
   # after v4.0.0 (GitHub files and issues).
   COLORIZINGDMD_REPOSITORY: PPUC/PPUC-Colorizing-DMD
-  COLORIZINGDMD_SHA: bd8a79b97dd22d1c7074d2922157823367ef1fe0
+  COLORIZINGDMD_SHA: d12df4d9eb5f5302b6860d6024f0ec883fe1f472
   # The VPX plugin SDK (plugins/plugins) of vpinball, at the commit the editor pins
   # (VPINBALL_SHA in its .github/workflows/qt-editor.yml).
   VPINBALL_REPOSITORY: vpinball/vpinball

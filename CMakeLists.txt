@@ -104,6 +104,7 @@ if(BUILD_TESTING)
         tests/ProposalTests.cpp tests/ApplyProposalTests.cpp src/Proposal.cpp
         tests/PupPackTests.cpp src/PupPack.cpp
         tests/PicturesTests.cpp tests/BackgroundsTests.cpp tests/TagsTests.cpp
+        tests/DumpTests.cpp
         tests/SkillsTests.cpp src/SkillCatalog.cpp src/Skills.cpp src/SkillWindows.cpp
         tests/TermsTests.cpp src/Tools.cpp src/Png.cpp)
     target_include_directories(aiassist_tests PRIVATE src)

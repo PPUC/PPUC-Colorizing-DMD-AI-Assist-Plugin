@@ -5,10 +5,13 @@
 // for it. Each call costs a round trip to the main thread (up to the editor's 20 ms bus tick),
 // so tools that need many frames take a Snapshot, all in one go.
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ColorizingDMDPlugin.h"
@@ -254,7 +257,8 @@ struct RuntimeRun {
 // of the original size. nullopt when the editor refused (no project, a bad shade, libserum).
 inline std::optional<RuntimeRun> runOriginalsNow(const ColorizingDMDEditorAPI* api,
                                                  const std::vector<uint8_t>& originals,
-                                                 uint32_t frameCount, bool withPictures)
+                                                 uint32_t frameCount, bool withPictures,
+                                                 bool hd = false)
 {
     if (api->version < 5 || !frameCount) {
         return std::nullopt;
@@ -262,11 +266,19 @@ inline std::optional<RuntimeRun> runOriginalsNow(const ColorizingDMDEditorAPI* a
     RuntimeRun run;
     run.results.resize(frameCount);
     if (withPictures) {
-        // The SD plane's size is that of a colorized frame.
-        const uint32_t size = api->GetColorizedFrame(0, 0, nullptr, 0, &run.width, &run.height);
+        // The SD plane's size is that of a colorized frame; a frame may have no HD picture.
+        uint32_t size = 0;
+        ColorizingDMDProjectInfo info{};
+        if (!hd) {
+            size = api->GetColorizedFrame(0, 0, nullptr, 0, &run.width, &run.height);
+        } else if (api->GetProjectInfo(&info)) {
+            run.width = info.hdWidth;
+            run.height = info.hdHeight;
+            size = run.width * run.height;
+        }
         run.pictures.resize(static_cast<std::size_t>(size) * frameCount);
     }
-    if (!api->RunOriginals(originals.data(), frameCount, 0, run.results.data(),
+    if (!api->RunOriginals(originals.data(), frameCount, hd ? 1 : 0, run.results.data(),
                            withPictures ? run.pictures.data() : nullptr)) {
         return std::nullopt;
     }
@@ -325,12 +337,49 @@ public:
 
     [[nodiscard]] std::optional<RuntimeRun> runOriginals(const std::vector<uint8_t>& originals,
                                                          uint32_t frameCount,
-                                                         bool withPictures) const
+                                                         bool withPictures,
+                                                         bool hd = false) const
     {
         std::optional<RuntimeRun> run;
-        m_run([&]() { run = runOriginalsNow(m_api, originals, frameCount, withPictures); });
+        m_run([&]() { run = runOriginalsNow(m_api, originals, frameCount, withPictures, hd); });
         return run;
     }
+
+    // ---- Version 22: a dump checked by the editor ------------------------------------------
+    struct DumpAnswer {
+        bool finished = false;
+        uint32_t result = CDMDPI_DUMP_FAILED;
+        std::string error;
+    };
+    // Has the editor read and check the dump, and waits for it. nullopt when it did not begin.
+    [[nodiscard]] std::optional<DumpAnswer> checkDump(const std::string& path) const
+    {
+        // The editor answers later on its main thread; what the answer is written to lives
+        // until then, also when the wait below ends with an exception as the plugin unloads.
+        using Shared = std::shared_ptr<DumpAnswer>;
+        const Shared answer = std::make_shared<DumpAnswer>();
+        bool begun = false;
+        m_run([&]() {
+            auto* held = new Shared(answer);
+            begun = m_api->version >= 22 &&
+                    m_api->CheckDump(m_endpoint, path.c_str(), &dumpChecked, held) != 0;
+            if (!begun) {
+                delete held;
+            }
+        });
+        if (!begun) {
+            return std::nullopt;
+        }
+        while (true) {
+            DumpAnswer now;
+            m_run([&]() { now = *answer; });
+            if (now.finished) {
+                return now;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+    }
+    [[nodiscard]] uint32_t endpoint() const { return m_endpoint; }
 
     // Runs the changes as one edit batch under the name, in one call on the main thread, so
     // the author cannot edit in between: recorded as one undo step when changes returns true,
@@ -733,6 +782,14 @@ public:
 
 private:
     static void MSGPIAPI reviewClosed(void*, uint32_t) {}
+    static void MSGPIAPI dumpChecked(void* userData, uint32_t result, const char* error)
+    {
+        const std::unique_ptr<std::shared_ptr<DumpAnswer>> held(
+            static_cast<std::shared_ptr<DumpAnswer>*>(userData));
+        (*held)->result = result;
+        (*held)->error = error ? error : "";
+        (*held)->finished = true;
+    }
 
     const ColorizingDMDEditorAPI* m_api;
     uint32_t m_endpoint;
